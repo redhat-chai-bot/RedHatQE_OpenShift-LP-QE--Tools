@@ -3,16 +3,16 @@
 Shared JSON tables for the BSOD detector. Scripts that need these values should read them from here; any inline
 copy elsewhere has to be kept in sync by hand. Paths are relative to `apps/bsod-detector/`.
 
-## Files and their consumers on this branch
+## Overview
 
-| File | Contents | Read at run time by |
+| File | Contents | Role |
 |---|---|---|
-| `bugcheck-codes.json` | Bug-check (stop) code -> name and description | `src/scripts/host/parse-dump-header.sh` |
-| `crash-control.json` | Desired `CrashControl` registry values, values that must be absent, dump types, page-file location | `src/scripts/guest/validate-crash-settings.ps1`; `src/scripts/host/preflight-rhov.sh` only copies it to the guest (see below) |
-| `event-sources.json` | Crash-relevant Windows event log entries | Nothing (reference data only) |
-| `host-signals.json` | Host-side kernel-log patterns and Hyper-V enlightenments | `src/scripts/host/collect-host-signals.sh` (host only) |
+| `bugcheck-codes.json` | Bug-check (stop) code -> name and description | Stop-code name lookup; non-null `relatedBugCheck` values in `host-signals.json` must resolve in it |
+| `crash-control.json` | Desired `CrashControl` registry values, values that must be absent, dump types, page-file location | Read by `src/scripts/guest/validate-crash-settings.ps1`; `src/scripts/host/preflight-rhov.sh` only copies it to the guest (see below) |
+| `event-sources.json` | Crash-relevant Windows event log entries | Reference data only; not read at run time |
+| `host-signals.json` | Host-side kernel-log patterns and Hyper-V enlightenments | Read by `src/scripts/host/collect-host-signals.sh` (host only) |
 
-No Windows guest configuration script on this branch reads these files; see
+The Windows guest configuration script proposed in pull request #10 reads none of these files; see
 [Windows guest configuration](#windows-guest-configuration).
 
 ## Files
@@ -20,10 +20,9 @@ No Windows guest configuration script on this branch reads these files; see
 ### `bugcheck-codes.json`
 Bug-check (stop) code -> name + description. `codes` is keyed by the canonical `0x`-prefixed 8-digit hex string;
 each entry has `name` and `description`.
-- **Consumer:** `parse-dump-header.sh` looks up the `name` of the code found in each dump header. A code that is not
-  listed gets a warning and a null name, and the script then reports `ok: false` and exits non-zero.
-  `BSOD_DET__CODES__FILE` overrides the path.
 - Curated subset (test-harness codes + common real-world crashes). Extend as needed.
+- Cross-check: every non-null `relatedBugCheck` in `host-signals.json` must be a key here (see
+  [Validation](#validation)).
 
 ### `crash-control.json`
 Crash-dump registry configuration under `CrashControl`, dump-type semantics, and page-file requirements.
@@ -32,8 +31,8 @@ Crash-dump registry configuration under `CrashControl`, dump-type semantics, and
 - `recommended.crashDumpType` and `recommended.values`: the desired values. The validator takes `CrashDumpEnabled`
   from `crashDumpTypes.<recommended.crashDumpType>` (or `-dumpType`), not from `recommended.values`, so keep the two
   consistent. It expects numbers as `DWord` and strings as `ExpandString`.
-- `recommended.absentValues`: values that must not exist (`DedicatedDumpFile`; the validator requires it to be
-  absent even if it is not listed).
+- `recommended.absentValues`: names of `CrashControl` values that must not exist. The validator reports each one
+  that is present as `must be absent`, and always checks `DedicatedDumpFile` this way, listed or not.
 - `pageFile.path` and `pageFile.value`: where the `PagingFiles` registry value lives. The adequacy rule described in
   `pageFile.notes` (a `C:` entry whose initial and maximum sizes are both at least physical RAM + 257 MB) is coded in
   the validator, not read from this file.
@@ -49,9 +48,6 @@ Consumers on this branch:
   `BSOD_DET__CONFIGURE__DUMPS` names an existing script.
   [Pull request #39](https://github.com/redhat-chai-bot/RedHatQE_OpenShift-LP-QE--Tools/pull/39) moves the
   preflight to the validator.
-
-The `_comment` and `notes` strings inside the file describe a golden image configured with exactly these values, with no
-`DedicatedDumpFile` and a page file of RAM + 257 MB. The golden-image scripts on this branch differ (see below).
 
 ### `event-sources.json`
 Crash-relevant event log `log` / `source` / `eventId` entries with their `meaning`.
@@ -75,33 +71,23 @@ domain XML.
 
 ## Windows guest configuration
 
-Golden-image configuration runs standalone inside the Windows guest, so it hard-codes its `CrashControl` and
-page-file settings instead of reading `crash-control.json`. Whichever configuration script is used has to match this
-table by hand: a change to `recommended.values` or `recommended.absentValues` here must be made in the guest
-configuration script(s) too, and a page-file rule change also needs the validator code. No test on this branch
-compares them. On this branch the golden-image scripts do not match; the script proposed in pull request #10 does.
-
-### On this branch
-`src/scripts/guest/` holds two golden-image scripts, a pre-reboot script and a post-reboot script. No script on this
-branch calls them. The pre-reboot script writes the six `recommended.values`, but it also sets `MinidumpDir` and
-sets `DedicatedDumpFile` to `C:\DedicatedDump.sys`, and registers a fixed 4096 MB `C:\pagefile.sys` instead of
-RAM + 257 MB. The post-reboot script requires `DedicatedDumpFile` to be set. Because `DedicatedDumpFile` must be
-absent, `validate-crash-settings.ps1` reports it as `must be absent` on a guest prepared this way.
-
-### Proposed in pull request #10
 [Pull request #10](https://github.com/redhat-chai-bot/RedHatQE_OpenShift-LP-QE--Tools/pull/10), which is not part of
-this branch, replaces both golden-image scripts with one idempotent script, `src/scripts/guest/configure--OS.ps1`.
-As proposed there:
+this branch, proposes a golden-image script, `src/scripts/guest/configure--OS.ps1`, that runs standalone inside the
+Windows guest and is safe to run again. As proposed there:
 - It reads no JSON configuration file, including those in this directory; its values are hard-coded in the script.
-- Those values match this branch's `crash-control.json`: `CrashDumpEnabled` 7, `AutoReboot` 0,
+  Its only JSON is the one-line result object it prints.
+- Those values match `recommended.values` in `crash-control.json`: `CrashDumpEnabled` 7, `AutoReboot` 0,
   `AlwaysKeepMemoryDump` 1, `Overwrite` 1 and `LogEvent` 1 as `DWord`, and `DumpFile` `%SystemRoot%\MEMORY.DMP` as
   `ExpandString`. It compares data only, so it does not correct the registry type of a value whose data already
   matches.
-- It removes `DedicatedDumpFile` and `C:\DedicatedDump.sys`, turns off the system-managed page file, and sets a
-  `pagefile.sys` on the system drive whose initial and maximum sizes are both at least RAM + 257 MB (the validator
-  accepts only a `C:` entry).
-- On this branch, `validate-crash-settings.ps1` reads `crash-control.json` whichever script configured the guest,
-  so it would check a guest prepared by `configure--OS.ps1` against this table, not against the script.
+- It deletes the `DedicatedDumpFile` value if present, turns off the system-managed page file, and sets a single
+  `pagefile.sys` entry on the system drive whose initial and maximum sizes are both at least RAM + 257 MB. The
+  validator accepts only a `C:` entry, so the two agree only when the system drive is `C:`.
+
+Because the script does not read `crash-control.json`, the two must be kept in sync by hand: a change to
+`recommended.values` or `recommended.absentValues` needs the same change in the script, and a page-file rule change
+must be made in both the script and the validator code. No test compares them. `validate-crash-settings.ps1` checks
+a guest against `crash-control.json`, not against the script, regardless of how the guest was configured.
 
 ## Validation
 
