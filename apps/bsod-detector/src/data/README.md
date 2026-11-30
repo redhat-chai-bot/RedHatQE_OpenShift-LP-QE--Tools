@@ -1,14 +1,16 @@
 # Data — source-of-truth lookups
 
-Shared lookup tables. Scripts **read** these; they never inline or duplicate the
-values. If a table is wrong, fix it here once and every consumer picks it up.
+Shared lookup tables. `parse-dump-header.sh`, `collect-host-signals.sh` and `configure-dumps.ps1` **read** these at
+run time; `event-sources.json` is reference data only. The golden-image scripts do not read `crash-control.json`: they
+carry their own CrashControl values inline, no test compares those values with the table, and they currently differ
+from it (see `crash-control.json` below). If a table is wrong, fix it here and in any inline copy.
 
 ## Consumer context
 
 | File | Consumed by |
 |---|---|
 | `bugcheck-codes.json` | Host-side scripts (parse-dump-header.sh) |
-| `crash-control.json` | Guest-side (configure-dumps.ps1); copied to the guest by preflight-rhov.sh |
+| `crash-control.json` | Guest-side (configure-dumps.ps1 applies it, or checks it with -VerifyOnly); copied to the guest by preflight-rhov.sh, which runs configure-dumps.ps1 with it; not read by the golden-image scripts (inline values) |
 | `event-sources.json` | Reference data only (no active script consumer) |
 | `host-signals.json` | **Host-only** (collect-host-signals.sh) |
 
@@ -23,8 +25,19 @@ Bug-check (stop) code -> name + description. Keyed by canonical `0x`-prefixed
 ### `crash-control.json`
 Crash-dump registry configuration under `CrashControl`, dump-type semantics, and
 page-file requirements.
-- **Consumers:** `configure-dumps.ps1` applies `recommended.values`; the
-  collector verifies live settings match before trusting a dump exists.
+- **Consumers:** `configure-dumps.ps1` writes `recommended.values` under `registryPath`, with `CrashDumpEnabled`
+  taken from the selected `crashDumpTypes` entry, or with `-VerifyOnly` only reports whether the live values match.
+  It also reports page-file adequacy from the `pageFile` location. `preflight-rhov.sh` copies this file to the guest
+  (`BSOD_DET__CRASH_CONTROL__FILE` overrides the host path), runs `configure-dumps.ps1` with `-DataFile` in apply mode
+  (without `-VerifyOnly`, so it writes the guest registry) and stops unless the values match, `AutoReboot` is 0, the
+  page file is adequate and no reboot is required.
+- **Not enforced yet:** no script reads `recommended.absentValues` (an existing `DedicatedDumpFile` is neither removed
+  nor reported, and `configure-dumps.ps1` counts it as adequate dump storage), compares registry value types
+  (`configure-dumps.ps1` compares values only), or checks the RAM plus 257 MB page-file size in `pageFile.notes`.
+- **Inline copies:** `golden-image-pre-reboot.ps1` writes its own CrashControl values and `golden-image-post-reboot.ps1`
+  checks its own expected values; neither reads this file. The pre-reboot script sets and the post-reboot script
+  requires `DedicatedDumpFile`; the pre-reboot script also writes `MinidumpDir` and creates a fixed 4096 MB page file,
+  so neither matches this table.
 
 ### `event-sources.json`
 Crash-relevant event log `log` / `source` / `eventId` entries with meaning.
