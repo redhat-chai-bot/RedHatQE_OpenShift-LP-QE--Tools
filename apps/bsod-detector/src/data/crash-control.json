@@ -1,5 +1,5 @@
 {
-  "_comment": "Crash-dump policy for the Windows test VM. golden-image-pre-reboot.ps1 applies the golden-image settings and golden-image-post-reboot.ps1 verifies them. At runtime, validate-crash-settings.ps1 compares live registry values and types against recommended.values and checks that recommended.absentValues are absent. It reports drift without changing the registry. Keep recommended.values.CrashDumpEnabled in sync with the entry selected by recommended.crashDumpType.",
+  "_comment": "Crash-dump policy for the Windows test VM. Apply this policy through Windows guest OS configuration or a guest-side script under apps/bsod-detector/src/scripts/guest/. At runtime, validation should compare live registry values and types against recommended.values, check that recommended.absentValues are absent, and report drift without changing the registry. Keep recommended.values.CrashDumpEnabled in sync with the entry selected by recommended.crashDumpType.",
   "_source": "Microsoft Learn: https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/automatic-memory-dump ; https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/active-memory-dump ; https://learn.microsoft.com/en-us/troubleshoot/windows-client/performance/how-to-determine-the-appropriate-page-file-size-for-64-bit-versions-of-windows",
   "registryPath": "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\CrashControl",
   "crashDumpTypes": {
@@ -41,6 +41,6 @@
   "pageFile": {
     "path": "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management",
     "value": "PagingFiles",
-    "notes": "golden-image-pre-reboot.ps1 configures a fixed C:\\pagefile.sys with both size fields set to guest physical RAM plus 257 MB. For this workflow, PagingFiles must contain a C: entry in the form <path> <initialMB> <maxMB>, with both sizes at least guest physical RAM plus 257 MB. Missing and system-managed page files do not meet this project policy. This threshold is not a general requirement for Automatic Memory Dump."
+    "notes": "Use Windows guest OS configuration or a guest-side script under apps/bsod-detector/src/scripts/guest/ to configure a fixed C:\\pagefile.sys with both size fields set to guest physical RAM plus 257 MB. For this workflow, PagingFiles must contain a C: entry in the form <path> <initialMB> <maxMB>, with both sizes at least guest physical RAM plus 257 MB. Missing and system-managed page files do not meet this project policy. This threshold is not a general requirement for Automatic Memory Dump."
   }
 }
