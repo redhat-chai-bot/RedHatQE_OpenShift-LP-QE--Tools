@@ -419,3 +419,148 @@ RunWatcher() {
   grep -q 'extract--guest-os--crash-info.sh' "$hostDir/watch-crash.sh"
   grep -q 'exec-crash' "$REPO_ROOT/src/scripts/crash-injector/trigger-bsod-intentional.sh"
 }
+
+# guest-agent.py CLI: only an inert, logging `oc` stand-in is reachable; no cluster, guest or crash action runs.
+MakeGuestAgentOCMock() {
+  typeset -g OC_LOG="${BATS_TMPDIR}/oc.log"
+  typeset -ga guestAgentEnvArr=(BSOD_DET__NAMESPACE=fixture-ns BSOD_DET__VM__NAME=fixture-vm)
+  cat > "${BATS_TMPDIR}/mockbin/oc" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${OC_LOG}"
+[[ "${1:-}" == --request-timeout=* ]] && shift
+case "$1 $2" in
+  'get pod') printf 'pod/virt-launcher-fixture-vm2-zzzzz\npod/virt-launcher-fixture-vm-abcde\n' ;;
+  'get vmi') printf '%s' "${VMI_ROWS:-}" ;;
+  'exec -n')
+    case "$(jq -r .execute <<<"${!#}")" in
+      guest-ping) echo '{"return":{}}' ;;
+      guest-exec)
+        [[ "${LAUNCH_FAIL:-0}" == 1 ]] && { echo 'error: fixture launch refused' >&2; exit 1; }
+        echo '{"return":{"pid":42}}' ;;
+      guest-exec-status)
+        case "${STATUS_REPLY:-exited}" in
+          unreachable) echo 'error: fixture agent unreachable' >&2; exit 1 ;;
+          running) echo '{"return":{"exited":false}}' ;;
+          *) printf '{"return":{"exited":true,"exitcode":%s,"out-data":"Zml4dHVyZSBvdXQ="}}\n' "${EXIT_CODE:-0}" ;;
+        esac ;;
+      guest-file-open) echo '{"return":1000}' ;;
+      guest-file-write) echo '{"return":{"count":1,"eof":false}}' ;;
+      guest-file-close) echo '{"return":{}}' ;;
+      *) exit 93 ;;
+    esac ;;
+  *) echo "unexpected oc: $*" >&2; exit 92 ;;
+esac
+EOF
+  chmod +x "${BATS_TMPDIR}/mockbin/oc"
+}
+
+RunGuestAgent() {
+  # Never fall through to a real `oc` on PATH.
+  [[ -x "${BATS_TMPDIR}/mockbin/oc" ]] || { echo 'guest-agent oc mock missing; refusing to run' >&2; return 1; }
+  # `env -i`: only these variables reach the helper, so no ambient cluster configuration or BSOD_DET__* target leaks in.
+  run env -i PATH="${BATS_TMPDIR}/mockbin:${PATH}" HOME="${BATS_TMPDIR}" OC_LOG="${OC_LOG}" VMI_ROWS="${VMI_ROWS:-}" \
+    LAUNCH_FAIL="${LAUNCH_FAIL:-0}" STATUS_REPLY="${STATUS_REPLY:-exited}" EXIT_CODE="${EXIT_CODE:-0}" \
+    "${guestAgentEnvArr[@]}" "${REAL_PYTHON}" "${hostDir}/guest-agent.py" "$@"
+}
+
+@test 'guest-agent usage errors, removed and unknown commands exit 2 without calling oc' {
+  MakeGuestAgentOCMock
+  RunGuestAgent
+  [ "${status}" -eq 2 ]
+  [[ "${output}" == *'guest-agent.py exec-crash <program>'* && "${output}" == *'guest-agent.py psfile <local.ps1>'* ]]
+  for subCmd in get exec-nowait bogus; do
+    RunGuestAgent "${subCmd}" fixture-a fixture-b
+    [ "${status}" -eq 2 ]; [ "${output}" = "unknown cmd ${subCmd}" ]
+  done
+  for subCmd in exec exec-crash psfile put; do
+    RunGuestAgent "${subCmd}"
+    [ "${status}" -eq 2 ]; [[ "${output}" == "${subCmd} requires "* ]]
+  done
+  RunGuestAgent put local-only
+  [ "${status}" -eq 2 ]; [ "${output}" = 'put requires a local path and a guest path' ]
+  RunGuestAgent psfile fixture.ps1 --companion local.json
+  [ "${status}" -eq 2 ]; [[ "${output}" == 'psfile expects --companion'* ]]
+  [ ! -e "${OC_LOG}" ]
+}
+
+@test 'guest-agent exec relays guest output and exit status and resolves the target once' {
+  MakeGuestAgentOCMock
+  EXIT_CODE=7 RunGuestAgent exec powershell.exe -NoProfile -Command fixture
+  [ "${status}" -eq 7 ]; [ "${output}" = 'fixture out' ]
+  [ "$(grep -c -- '-o name$' "${OC_LOG}")" -eq 1 ]
+  [ "$(grep -c -- ' exec -n fixture-ns virt-launcher-fixture-vm-abcde -- virsh qemu-agent-command --timeout 300 fixture-ns_fixture-vm ' "${OC_LOG}")" -eq 2 ]
+}
+
+@test 'guest-agent exec-crash launch failure exits 1 without a disconnect report or status poll' {
+  MakeGuestAgentOCMock
+  LAUNCH_FAIL=1 RunGuestAgent exec-crash 'C:\fixture\inert.exe' /fixture-arg
+  [ "${status}" -eq 1 ]
+  [[ "${output}" == *'fixture launch refused'* && "${output}" != *disconnected* ]]
+  [ "$(grep -c -- '--timeout 20 fixture-ns_fixture-vm {"execute": "guest-exec"' "${OC_LOG}")" -eq 1 ]
+  [ "$(grep -c 'guest-exec-status' "${OC_LOG}" || true)" -eq 0 ]
+}
+
+@test 'guest-agent exec-crash agent loss after an acknowledged launch is reported as a disconnect' {
+  MakeGuestAgentOCMock
+  STATUS_REPLY=unreachable RunGuestAgent exec-crash 'C:\fixture\inert.exe'
+  [ "${status}" -eq 0 ]
+  [ "$(jq -r '"\(.disconnected) \(.pid)"' <<<"${output}")" = 'true 42' ]
+  [[ "$(jq -r .message <<<"${output}")" == *'fixture agent unreachable'* ]]
+  [ "$(grep -c -- '--timeout 20 fixture-ns_fixture-vm {"execute": "guest-exec"' "${OC_LOG}")" -eq 1 ]
+  [ "$(grep -c -- '--timeout 5 fixture-ns_fixture-vm {"execute": "guest-exec-status"' "${OC_LOG}")" -eq 1 ]
+}
+
+@test 'guest-agent exec-crash that stays observable for the whole window exits 124, not success' {
+  MakeGuestAgentOCMock
+  guestAgentEnvArr+=(BSOD_TRIGGER_CONFIRM_TIMEOUT=1)
+  STATUS_REPLY=running RunGuestAgent exec-crash 'C:\fixture\inert.exe'
+  [ "${status}" -eq 124 ]
+  [ "${output}" = 'crash command remained observable for 1s' ]
+  [ "$(grep -c -- '--timeout 5 fixture-ns_fixture-vm {"execute": "guest-exec-status"' "${OC_LOG}")" -ge 1 ]
+}
+
+@test 'guest-agent unresolvable targets exit 1 before any agent command' {
+  MakeGuestAgentOCMock
+  guestAgentEnvArr=()
+  RunGuestAgent exec-crash 'C:\fixture\inert.exe'
+  [ "${status}" -eq 1 ]; [[ "${output}" == 'guest-agent: no VirtualMachineInstance found'* ]]
+  VMI_ROWS=$'ns-a vm-a\nns-b vm-b' RunGuestAgent ping
+  [ "${status}" -eq 1 ]; [[ "${output}" == *'multiple VMs found'* ]]
+  [ "$(grep -c ' get vmi -A ' "${OC_LOG}")" -eq 2 ]
+  [ "$(grep -c ' exec ' "${OC_LOG}" || true)" -eq 0 ]
+}
+
+@test 'guest-agent psfile uploads the script and companions to the Windows temp directory and runs it' {
+  MakeGuestAgentOCMock
+  printf 'Write-Output fixture\n' > "${BATS_TMPDIR}/configure-dumps.ps1"
+  printf '{}\n' > "${BATS_TMPDIR}/crash-control.json"
+  RunGuestAgent psfile "${BATS_TMPDIR}/configure-dumps.ps1" \
+    --companion "${BATS_TMPDIR}/crash-control.json" 'C:\Windows\Temp\crash-control.json' -- -VerifyOnly
+  [ "${status}" -eq 0 ]
+  grep -qF '"path": "C:\\Windows\\Temp\\configure-dumps.ps1", "mode": "wb"' "${OC_LOG}"
+  grep -qF '"path": "C:\\Windows\\Temp\\crash-control.json", "mode": "wb"' "${OC_LOG}"
+  grep -qF '"path": "powershell.exe", "arg": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "C:\\Windows\\Temp\\configure-dumps.ps1", "-VerifyOnly"]' \
+    "${OC_LOG}"
+}
+
+@test 'guest-agent ping and put report results; put reads the local file before contacting the cluster' {
+  MakeGuestAgentOCMock
+  RunGuestAgent ping
+  [ "${status}" -eq 0 ]; [ "${output}" = '{}' ]
+  grep -qF -- '--timeout 10 fixture-ns_fixture-vm {"execute": "guest-ping"}' "${OC_LOG}"
+  printf 'abc' > "${BATS_TMPDIR}/fixture.bin"
+  RunGuestAgent put "${BATS_TMPDIR}/fixture.bin" 'C:\Temp\fixture.bin'
+  [ "${status}" -eq 0 ]; [ "${lines[-1]}" = 'wrote 3 bytes -> C:\Temp\fixture.bin' ]
+  rm -f "${OC_LOG}"
+  RunGuestAgent put "${BATS_TMPDIR}/missing.bin" 'C:\Temp\missing.bin'
+  [ "${status}" -eq 1 ]; [[ "${output}" == *FileNotFoundError* ]]
+  [ ! -e "${OC_LOG}" ]
+}
+
+@test 'tracked guest-agent callers use only supported subcommands' {
+  # Direct and BSOD_DET__GUEST_AGENT__BIN-wrapped call sites; helper and message mentions are not invocations.
+  typeset subCmds=''
+  subCmds="$(grep -rhoE '(guest-agent\.py"|"\$\{guestAgent\[@\]\}") [a-z-]+' "${REPO_ROOT}/src" --include='*.sh' | awk '{print $2}' | sort -u)"
+  [[ "${subCmds}" == *exec-crash* ]]
+  [ -z "$(grep -vxE 'ping|exec|exec-crash|put|psfile' <<<"${subCmds}" || true)" ]
+}

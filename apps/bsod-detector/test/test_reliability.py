@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
+import __future__
 import base64
 import contextlib
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
-import os
 import struct
 import subprocess
 import sys
 import tempfile
+import types
+import typing
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -239,43 +242,335 @@ class ReliabilityTests(unittest.TestCase):
             self.assertNotEqual(wrong.returncode, 0)
 
 
+class UnexpectedCall(BaseException):
+    '''Raised by the fakes for an unanticipated call; a BaseException so the agent's `except Exception` cannot absorb it.'''
+
+
+class RawStdout(str):
+    '''A FakeOC reply printed verbatim with exit status 0 (e.g. a non-JSON virsh reply).'''
+
+
+class FakeOC:
+    '''Inert stand-in for the guest agent's subprocess.run: answers `oc get` reads and qemu-agent-command calls from fixtures.
+
+    `replies` maps a QMP `execute` name to replies consumed in order (the last one repeats). A dict is the
+    `return` payload, a RawStdout is printed as is, another str is a failed virsh call with that stderr text,
+    and an exception instance is raised. Any other call raises UnexpectedCall.
+    '''
+
+    def __init__(self, pods=(), vmiRows=(), replies=None):
+        self.calls = []
+        self.pods = list(pods)
+        self.vmiRows = list(vmiRows)
+        self.replies = {execute: list(queue) for execute, queue in (replies or {}).items()}
+
+    def Run(self, argv, **kwargs):
+        '''Record `argv` and answer it like `oc` would, from the fixtures only.'''
+        self.calls.append(list(argv))
+        ocArgs = argv[2:]  # Drop 'oc' and '--request-timeout=...'.
+        if ocArgs[:2] == ['get', 'pod']:
+            return subprocess.CompletedProcess(argv, 0, '\n'.join('pod/' + podName for podName in self.pods), '')
+        if ocArgs[:2] == ['get', 'vmi']:
+            return subprocess.CompletedProcess(argv, 0, '\n'.join(self.vmiRows), '')
+        execute = json.loads(argv[-1])['execute'] if ocArgs[0] == 'exec' else ''
+        if execute not in self.replies:
+            raise UnexpectedCall(f'unexpected oc call: {argv}')
+        queue = self.replies[execute]
+        reply = queue.pop(0) if len(queue) > 1 else queue[0]
+        if isinstance(reply, BaseException):
+            raise reply
+        if isinstance(reply, RawStdout):
+            return subprocess.CompletedProcess(argv, 0, str(reply), '')
+        if isinstance(reply, str):
+            return subprocess.CompletedProcess(argv, 1, '', reply)
+        return subprocess.CompletedProcess(argv, 0, json.dumps({'return': reply}), '')
+
+    def Lookups(self):
+        '''Return the `oc get <kind>` pairs issued for target resolution.'''
+        return [call[2:4] for call in self.calls if call[2] == 'get']
+
+    def AgentCalls(self):
+        '''Return (namespace, pod, domain, execute) for every qemu-agent-command call.'''
+        return [(call[4], call[5], call[-2], json.loads(call[-1])['execute']) for call in self.calls if call[2] == 'exec']
+
+    def Arguments(self, execute):
+        '''Return the QMP `arguments` of every call to `execute`.'''
+        return [json.loads(call[-1]).get('arguments') for call in self.calls
+                if call[2] == 'exec' and json.loads(call[-1])['execute'] == execute]
+
+
+class FakeClock:
+    '''Deterministic replacement for the guest agent's time module: sleep() advances time instantly.'''
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def Now(self):
+        '''Serve both time() and monotonic().'''
+        return self.now
+
+    def Sleep(self, seconds):
+        '''Advance the clock without waiting.'''
+        self.now += seconds
+
+
+def B64(text):
+    '''Encode `text` the way qemu-guest-agent returns captured output.'''
+    return base64.b64encode(text.encode()).decode()
+
+
+explicitTarget = types.MappingProxyType({'BSOD_DET__NAMESPACE': 'ns-a', 'BSOD_DET__VM__NAME': 'vm-a', 'BSOD_DET__POD__NAME': 'pod-a'})
+
+
 class GuestAgentExitTests(unittest.TestCase):
+    '''guest-agent.py, fully mocked: no `oc`, cluster, guest or crash action is ever reached.'''
+
+    @staticmethod
+    def LoadModule():
+        '''Load guest-agent.py as a module; loading has no side effects.'''
+        spec = importlib.util.spec_from_file_location('guest_agent', HOST / 'guest-agent.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
     @classmethod
     def setUpClass(cls):
-        spec = importlib.util.spec_from_file_location("guest_agent", HOST / "guest-agent.py")
-        cls.module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.module)
+        cls.module = cls.LoadModule()
 
-    def test_guest_nonzero_exit_is_propagated(self):
-        with mock.patch.object(self.module, "guest_exec", return_value={"exitcode": 7, "stdout": "out", "stderr": "err"}), \
-                mock.patch.object(sys, "argv", ["guest-agent.py", "exec", "fixture.exe"]), \
-                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            status = self.module.main()
-        self.assertEqual(status, 7)
+    def setUp(self):
+        # Fail closed: any subprocess call not answered by a FakeOC errors the test instead of running.
+        self.UseOC(None)
+        self.clock = FakeClock()
+        patcher = mock.patch.object(self.module, 'time', types.SimpleNamespace(
+            time=self.clock.Now, monotonic=self.clock.Now, sleep=self.clock.Sleep))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-    def test_crash_command_immediate_exit_is_propagated(self):
-        launched = {"pid": 42}
-        exited = {"exited": True, "exitcode": 9, "err-data": base64.b64encode(b"failed").decode()}
-        with mock.patch.object(self.module, "agent", side_effect=[launched, exited]), \
-                mock.patch.object(sys, "argv", ["guest-agent.py", "exec-crash", "fixture.exe"]), \
-                mock.patch.dict(os.environ, {"BSOD_TRIGGER_CONFIRM_TIMEOUT": "2"}), \
-                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            status = self.module.main()
-        self.assertEqual(status, 9)
+    def UseOC(self, fakeOC):
+        '''Route the module's subprocess.run to `fakeOC` (None blocks every call) for this test only.'''
+        def Blocked(argv, **kwargs):
+            raise UnexpectedCall(f'unmocked subprocess call: {argv}')
+        patcher = mock.patch.object(self.module, 'subprocess', types.SimpleNamespace(
+            run=fakeOC.Run if fakeOC else Blocked, TimeoutExpired=subprocess.TimeoutExpired))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return fakeOC
 
-    def test_crash_command_confirmed_launch_then_disconnect_succeeds(self):
-        with mock.patch.object(self.module, "agent", side_effect=[{"pid": 42}, RuntimeError("transport lost")]), \
-                mock.patch.object(sys, "argv", ["guest-agent.py", "exec-crash", "fixture.exe"]), \
-                mock.patch.dict(os.environ, {"BSOD_TRIGGER_CONFIRM_TIMEOUT": "2"}), \
-                contextlib.redirect_stdout(io.StringIO()) as stdout:
-            status = self.module.main()
+    def RunMain(self, *cliArgs, environ=None):
+        '''Run Main() with an explicit environment and return (status, stdout, stderr).'''
+        with contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr:
+            status = self.module.Main(['guest-agent.py', *cliArgs], {} if environ is None else environ)
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_Main_ExecPropagatesNonzeroGuestExit(self):
+        with mock.patch.object(self.module.GuestAgent, 'GuestExec', return_value={'exitcode': 7, 'stdout': 'out', 'stderr': 'err'}):
+            status, stdout, stderr = self.RunMain('exec', 'fixture.exe')
+        self.assertEqual((status, stdout, stderr), (7, 'out\n', 'err\n'))
+
+    def test_Main_ExecCrashPropagatesImmediateGuestExit(self):
+        exited = {'exited': True, 'exitcode': 9, 'err-data': B64('failed')}
+        with mock.patch.object(self.module.GuestAgent, 'SendCommand', side_effect=[{'pid': 42}, exited]):
+            status, stdout, stderr = self.RunMain('exec-crash', 'fixture.exe', environ={'BSOD_TRIGGER_CONFIRM_TIMEOUT': '2'})
+        self.assertEqual((status, stdout, stderr), (9, '', 'failed\n'))
+
+    def test_Main_ExecCrashConfirmedLaunchThenDisconnectSucceeds(self):
+        with mock.patch.object(self.module.GuestAgent, 'SendCommand', side_effect=[{'pid': 42}, RuntimeError('transport lost')]):
+            status, stdout, _ = self.RunMain('exec-crash', 'fixture.exe', environ={'BSOD_TRIGGER_CONFIRM_TIMEOUT': '2'})
         self.assertEqual(status, 0)
-        self.assertTrue(json.loads(stdout.getvalue())["disconnected"])
+        self.assertEqual(json.loads(stdout), {'pid': 42, 'disconnected': True, 'message': 'transport lost'})
 
-    def test_psfile_companion_contract(self):
-        companions, arguments = self.module._psfile_args(["--companion", "local.json", r"C:\Windows\Temp\local.json", "--", "-VerifyOnly"])
-        self.assertEqual(companions, [("local.json", r"C:\Windows\Temp\local.json")])
-        self.assertEqual(arguments, ["-VerifyOnly"])
+    def test_ParsePSfileArgs_CompanionContract(self):
+        companions, arguments = self.module.ParsePSfileArgs(['--companion', 'local.json', r'C:\Windows\Temp\local.json', '--', '-VerifyOnly'])
+        self.assertEqual(companions, [('local.json', r'C:\Windows\Temp\local.json')])
+        self.assertEqual(arguments, ['-VerifyOnly'])
+        self.assertEqual(self.module.ParsePSfileArgs(['-VerifyOnly']), ([], ['-VerifyOnly']))
+        for malformed in (['--companion', 'local.json'], ['--companion', 'a', 'b', 'stray']):
+            with self.assertRaises(ValueError):
+                self.module.ParsePSfileArgs(malformed)
+
+    def test_Main_ExecCrashLaunchFailureIsNotReportedAsDisconnect(self):
+        fakeOC = self.UseOC(FakeOC(replies={'guest-exec': ['error: fixture launch refused']}))
+        with self.assertRaisesRegex(RuntimeError, 'fixture launch refused'), \
+                contextlib.redirect_stdout(io.StringIO()) as stdout:
+            self.module.Main(['guest-agent.py', 'exec-crash', r'C:\fixture\inert.exe'], explicitTarget)
+        self.assertEqual(stdout.getvalue(), '')
+        self.assertEqual([call[3] for call in fakeOC.AgentCalls()], ['guest-exec'])
+
+    def test_Main_ExecCrashWithoutCrashInWindowExits124(self):
+        fakeOC = self.UseOC(FakeOC(replies={'guest-exec': [{'pid': 42}], 'guest-exec-status': [{'exited': False}]}))
+        status, stdout, stderr = self.RunMain('exec-crash', r'C:\fixture\inert.exe',
+                                              environ=dict(explicitTarget, BSOD_TRIGGER_CONFIRM_TIMEOUT='3'))
+        self.assertEqual((status, stdout, stderr), (124, '', 'crash command remained observable for 3s\n'))
+        self.assertEqual([call[3] for call in fakeOC.AgentCalls()], ['guest-exec'] + ['guest-exec-status'] * 3)
+
+    def test_Main_ExecCrashUnresolvableTargetFailsBeforeLaunch(self):
+        fakeOC = self.UseOC(FakeOC(vmiRows=[]))
+        status, stdout, stderr = self.RunMain('exec-crash', r'C:\fixture\inert.exe')
+        self.assertEqual((status, stdout), (1, ''))
+        self.assertIn('guest-agent: no VirtualMachineInstance found', stderr)
+        self.assertEqual(fakeOC.AgentCalls(), [])
+
+    def test_Main_ExecCrashInvalidConfirmTimeoutNeverLaunches(self):
+        with mock.patch.object(self.module.GuestAgent, 'SendCommand') as sendCommand, self.assertRaises(ValueError):
+            self.RunMain('exec-crash', r'C:\fixture\inert.exe', environ={'BSOD_TRIGGER_CONFIRM_TIMEOUT': 'soon'})
+        sendCommand.assert_not_called()
+
+    def test_SendCommand_TransportFailuresBecomeRuntimeError(self):
+        guestAgent = self.module.GuestAgent(namespace='ns-a', vmName='vm-a', podName='pod-a')
+        for reply, expected in ((subprocess.TimeoutExpired('oc', 15), 'oc exec timed out after 15s'),
+                                (OSError('fixture: no oc client'), 'oc exec failed: fixture: no oc client'),
+                                ('error: fixture virsh failure', r'virsh failed \(timeout=10\): error: fixture virsh failure'),
+                                (RawStdout('not json'), 'invalid response from virsh: not json'),
+                                (RawStdout('{"error": {}}'), 'invalid response from virsh')):
+            with self.subTest(expected=expected):
+                self.UseOC(FakeOC(replies={'guest-ping': [reply]}))
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    guestAgent.SendCommand({'execute': 'guest-ping'}, timeout=10)
+        # A status poll that hangs after an acknowledged launch is the crash signal, not an error.
+        self.UseOC(FakeOC(replies={'guest-exec': [{'pid': 42}], 'guest-exec-status': [subprocess.TimeoutExpired('oc', 10)]}))
+        self.assertEqual(guestAgent.GuestExecCrash(r'C:\fixture\inert.exe', pollTimeout=3),
+                         {'pid': 42, 'disconnected': True, 'message': 'oc exec timed out after 10s: '
+                          + str(subprocess.TimeoutExpired('oc', 10))})
+
+    def test_Main_UsageErrorsAndUnknownCommandsNeverCallOC(self):
+        status, stdout, _ = self.RunMain()
+        self.assertEqual(status, 2)
+        self.assertEqual(stdout, self.module.__doc__ + '\n')
+        for usage in ('ping', 'exec <program>', 'exec-crash <program>', 'put <localPath> <guestPath>', 'psfile <local.ps1>'):
+            self.assertIn('guest-agent.py ' + usage, stdout)
+        for cliArgs, expectedStdout in ((['get', r'C:\remote', 'local'], 'unknown cmd get\n'),
+                                        (['exec-nowait', 'fixture.exe'], 'unknown cmd exec-nowait\n'),
+                                        (['bogus'], 'unknown cmd bogus\n'),
+                                        (['exec'], ''), (['exec-crash'], ''), (['psfile'], ''),
+                                        (['put'], ''), (['put', 'local-only'], ''),
+                                        (['psfile', 'script.ps1', '--companion', 'local.json'], '')):
+            with self.subTest(cliArgs=cliArgs):
+                status, stdout, stderr = self.RunMain(*cliArgs)
+                self.assertEqual((status, stdout), (2, expectedStdout))
+                self.assertEqual(bool(stderr), not expectedStdout)
+
+    def test_ResolveTarget_ExplicitTargetNeedsNoLookups(self):
+        fakeOC = self.UseOC(FakeOC(replies={'guest-ping': [{}]}))
+        status, stdout, _ = self.RunMain('ping', environ=dict(explicitTarget, BSOD_DET__DOMAIN__NAME='custom-domain'))
+        self.assertEqual((status, stdout), (0, '{}\n'))
+        self.assertEqual(fakeOC.Lookups(), [])
+        self.assertEqual(fakeOC.AgentCalls(), [('ns-a', 'pod-a', 'custom-domain', 'guest-ping')])
+
+    def test_ResolveTarget_ResolvesOncePerInstance(self):
+        fakeOC = self.UseOC(FakeOC(pods=['virt-launcher-vm-a2-xyz', 'virt-launcher-vm-a-abcde'], replies={'guest-ping': [{}]}))
+        guestAgent = self.module.GuestAgent(namespace='ns-a', vmName='vm-a')
+        guestAgent.SendCommand({'execute': 'guest-ping'})
+        guestAgent.SendCommand({'execute': 'guest-ping'})
+        self.assertEqual(fakeOC.Lookups(), [['get', 'pod']])
+        self.assertEqual(fakeOC.AgentCalls(), [('ns-a', 'virt-launcher-vm-a-abcde', 'ns-a_vm-a', 'guest-ping')] * 2)
+
+    def test_ResolveTarget_InstancesAndInvocationsDoNotShareTargetState(self):
+        fakeOC = self.UseOC(FakeOC(pods=['virt-launcher-vm-a-abcde', 'virt-launcher-vm-b-fghij'], replies={'guest-ping': [{}]}))
+        agentA = self.module.GuestAgent(namespace='ns-a', vmName='vm-a')
+        agentB = self.module.GuestAgent(namespace='ns-b', vmName='vm-b')
+        self.assertEqual(agentA.ResolveTarget().podName, 'virt-launcher-vm-a-abcde')
+        self.assertEqual(agentB.ResolveTarget().podName, 'virt-launcher-vm-b-fghij')
+        self.assertEqual(agentA.ResolveTarget(), ('ns-a', 'vm-a', 'virt-launcher-vm-a-abcde', 'ns-a_vm-a'))
+        for namespace, vmName in (('ns-a', 'vm-a'), ('ns-b', 'vm-b')):
+            status, stdout, _ = self.RunMain('ping', environ={'BSOD_DET__NAMESPACE': namespace, 'BSOD_DET__VM__NAME': vmName})
+            self.assertEqual((status, stdout), (0, '{}\n'))
+        self.assertEqual([call[:3] for call in fakeOC.AgentCalls()],
+                         [('ns-a', 'virt-launcher-vm-a-abcde', 'ns-a_vm-a'), ('ns-b', 'virt-launcher-vm-b-fghij', 'ns-b_vm-b')])
+
+    def test_ResolveTarget_DerivationRules(self):
+        fakeOC = self.UseOC(FakeOC(vmiRows=['ns-v vm-v'], pods=['virt-launcher-vm-v-abcde']))
+        self.assertEqual(self.module.GuestAgent(domainName='ns-d_vm-d', podName='pod-d').ResolveTarget(),
+                         ('ns-d', 'vm-d', 'pod-d', 'ns-d_vm-d'))
+        self.assertEqual(fakeOC.calls, [])
+        with self.assertRaisesRegex(self.module.TargetError, 'namespace unknown'):
+            self.module.GuestAgent(vmName='vm-v').ResolveTarget()
+        self.assertEqual(fakeOC.calls, [])
+        self.assertEqual(self.module.GuestAgent().ResolveTarget(), ('ns-v', 'vm-v', 'virt-launcher-vm-v-abcde', 'ns-v_vm-v'))
+        self.assertIn('-A', fakeOC.calls[0])
+        fakeOC.calls.clear()
+        self.assertEqual(self.module.GuestAgent(namespace='ns-v').ResolveTarget().vmName, 'vm-v')
+        self.assertEqual(fakeOC.calls[0][2:6], ['get', 'vmi', '-n', 'ns-v'])
+        fakeOC.vmiRows = ['ns-v vm-v', 'ns-w vm-w']
+        with self.assertRaisesRegex(self.module.TargetError, 'multiple VMs found'):
+            self.module.GuestAgent().ResolveTarget()
+        with self.assertRaisesRegex(self.module.TargetError, "no running virt-launcher pod for VM 'vm-z'"):
+            self.module.GuestAgent(namespace='ns-v', vmName='vm-z').ResolveTarget()
+
+    def test_GuestExec_StatusErrorsRetryUntilTheLastTenSeconds(self):
+        exited = {'exited': True, 'exitcode': 0, 'out-data': B64('ok')}
+        with mock.patch.object(self.module.GuestAgent, 'SendCommand', side_effect=[{'pid': 5}, RuntimeError('blip'), {'exited': False}, exited]):
+            result = self.module.GuestAgent().GuestExec('fixture.exe', pollTimeout=600)
+        self.assertEqual(result, {'pid': 5, 'exitcode': 0, 'stdout': 'ok', 'stderr': ''})
+        with mock.patch.object(self.module.GuestAgent, 'SendCommand', side_effect=[{'pid': 6}, RuntimeError('blip')]), \
+                self.assertRaisesRegex(RuntimeError, 'guest-exec timed out waiting for pid 6: blip'):
+            self.module.GuestAgent().GuestExec('fixture.exe', pollTimeout=10)
+        with mock.patch.object(self.module.GuestAgent, 'SendCommand', side_effect=[{'pid': 7}] + [{'exited': False}] * 3):
+            self.assertEqual(self.module.GuestAgent().GuestExec('fixture.exe', pollTimeout=9),
+                             {'pid': 7, 'timeout': True, 'message': 'waited 9s without exit'})
+
+    def test_PrintExecResult_TimeoutAndMissingExitCode(self):
+        for result, expected in (({'pid': 1, 'timeout': True, 'message': 'fixture window'}, (124, 'fixture window\n')),
+                                 ({'pid': 1, 'stdout': 'partial'}, (125, 'guest command did not report an exit code\n'))):
+            with self.subTest(result=result), contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual((self.module.PrintExecResult(result), stderr.getvalue()), expected)
+
+    def test_GuestPut_ChunksUploadAndAlwaysAttemptsClose(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            localPath = Path(temporary) / 'payload.bin'
+            payload = bytes(range(256)) * 257  # 65792 bytes: one full 64 KiB chunk plus a remainder.
+            localPath.write_bytes(payload)
+            fakeOC = self.UseOC(FakeOC(replies={'guest-file-open': [1000], 'guest-file-write': [{'count': 1}], 'guest-file-close': [{}]}))
+            guestAgent = self.module.GuestAgent(namespace='ns-a', vmName='vm-a', podName='pod-a')
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(guestAgent.GuestPut(str(localPath), r'C:\Temp\payload.bin'), len(payload))
+            self.assertEqual([call[3] for call in fakeOC.AgentCalls()],
+                             ['guest-file-open', 'guest-file-write', 'guest-file-write', 'guest-file-close'])
+            self.assertEqual(fakeOC.Arguments('guest-file-open'), [{'path': r'C:\Temp\payload.bin', 'mode': 'wb'}])
+            writes = fakeOC.Arguments('guest-file-write')
+            self.assertEqual(b''.join(base64.b64decode(write['buf-b64']) for write in writes), payload)
+            self.assertEqual({write['handle'] for write in writes} | {close['handle'] for close in fakeOC.Arguments('guest-file-close')}, {1000})
+            fakeOC.calls.clear()
+            localPath.write_bytes(b'')
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(guestAgent.GuestPut(str(localPath), r'C:\Temp\payload.bin'), 0)
+            self.assertEqual([call[3] for call in fakeOC.AgentCalls()], ['guest-file-open', 'guest-file-close'])
+            fakeOC.calls.clear()
+            localPath.write_bytes(payload)
+            fakeOC.replies['guest-file-write'] = ['error: fixture write failed']
+            with self.assertRaisesRegex(RuntimeError, 'fixture write failed'):
+                guestAgent.GuestPut(str(localPath), r'C:\Temp\payload.bin')
+            self.assertEqual([call[3] for call in fakeOC.AgentCalls()], ['guest-file-open', 'guest-file-write', 'guest-file-close'])
+
+    def test_Main_PSfileUploadsToWindowsTempThenRunsScript(self):
+        callOrder = []
+        with mock.patch.object(self.module.GuestAgent, 'GuestPut', side_effect=lambda local, guest: callOrder.append(guest) or 3) as guestPut, \
+                mock.patch.object(self.module.GuestAgent, 'GuestExec',
+                                  side_effect=lambda *args, **kwargs: callOrder.append('exec') or {'exitcode': 0}) as guestExec:
+            status, _, stderr = self.RunMain('psfile', 'scripts/configure-dumps.ps1',
+                                             '--companion', 'crash-control.json', r'C:\Windows\Temp\crash-control.json', '--', '-VerifyOnly')
+        self.assertEqual(status, 0)
+        self.assertEqual(callOrder, [r'C:\Windows\Temp\configure-dumps.ps1', r'C:\Windows\Temp\crash-control.json', 'exec'])
+        self.assertEqual(guestPut.call_args_list, [mock.call('scripts/configure-dumps.ps1', r'C:\Windows\Temp\configure-dumps.ps1'),
+                                                   mock.call('crash-control.json', r'C:\Windows\Temp\crash-control.json')])
+        guestExec.assert_called_once_with('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                                                             r'C:\Windows\Temp\configure-dumps.ps1', '-VerifyOnly'], pollTimeout=600)
+        self.assertIn(r'uploaded 3 bytes -> C:\Windows\Temp\configure-dumps.ps1', stderr)
+
+    def test_GuestAgentScript_HoldsNoMutableStateAndHintsEvaluate(self):
+        module = self.LoadModule()  # Unpatched copy: setUp() swaps this test's `subprocess` and `time`.
+        for name, value in vars(module).items():
+            if name.startswith('__') or value is __future__.annotations:
+                continue
+            with self.subTest(name=name):
+                self.assertTrue(inspect.ismodule(value) or inspect.isclass(value) or inspect.isfunction(value))
+        # Annotations stay evaluable at runtime on the oldest supported Python (3.9): no PEP 604 `X | None`.
+        callables = [value for value in vars(module).values() if inspect.isfunction(value)]
+        callables += [value for value in vars(module.GuestAgent).values() if inspect.isfunction(value)]
+        callables += [module.GuestAgent.FromEnvironment, module.GuestTarget]
+        for annotated in callables:
+            with self.subTest(callable=annotated.__qualname__):
+                typing.get_type_hints(annotated, vars(module))
 
 
 if __name__ == "__main__":
