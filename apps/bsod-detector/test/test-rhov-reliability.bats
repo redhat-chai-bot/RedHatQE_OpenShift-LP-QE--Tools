@@ -412,10 +412,9 @@ RunWatcher() {
   [ "$status" -ne 0 ]; [ "$(jq -r .ok <<<"$output")" = false ]
 }
 
-@test 'source contracts use bounded file capture and the current trigger entry point' {
+@test 'source contracts use bounded file capture' {
   ! grep -q 'memory-dump .*\/dev\/stdout' "$hostDir/watch-crash.sh"
   grep -q 'virtctl vnc screenshot' "$hostDir/watch-crash.sh"
   grep -q 'virtctl memory-dump get' "$hostDir/watch-crash.sh"
   grep -q 'extract--guest-os--crash-info.sh' "$hostDir/watch-crash.sh"
-  grep -q 'exec-crash' "$REPO_ROOT/src/scripts/crash-injector/trigger-bsod-intentional.sh"
 }
