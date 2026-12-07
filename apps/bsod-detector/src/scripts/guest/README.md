@@ -1,103 +1,194 @@
 # Guest Scripts
 
-PowerShell scripts that run **inside Windows VMs** via the qemu-guest-agent tunnel.
+PowerShell scripts that run **inside the Windows guest**. Paths are relative to `apps/bsod-detector/`.
 
-These scripts configure Windows crash dump settings and prepare the golden image.
+| Script                | Purpose                                                                                                                                                   | How it runs                                                                                                                           |
+|-----------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------|
+| `configure--OS.ps1`   | Prepare the golden image: crash-dump registry values, page file and, optionally, the VirtIO storage drivers and the QEMU Guest Agent. Safe to run again.  | By hand in an elevated PowerShell session inside the guest. No script in this repository calls it.                                    |
+| `configure-dumps.ps1` | Apply `src/data/crash-control.json` before a crash test and report the values preflight checks before arming.                                             | `src/scripts/host/preflight-rhov.sh` through `guest-agent.py psfile` (see [Guest-agent communication](#guest-agent-communication)).   |
 
-## Script Overview
+`configure--OS.ps1` replaces the earlier separate pre-reboot and post-reboot golden-image scripts, which are no longer
+in this directory. Unlike those scripts, it does not install pvpanic, change the Windows recovery settings, set
+`MinidumpDir` or restart Windows.
 
-### `configure-dumps.ps1`
+---
 
-**Purpose**: Apply and verify Windows crash dump registry settings before BSOD injection.
+## `configure--OS.ps1`
 
-**Called by**: `preflight-rhov.sh` via `guest-agent.py psfile`
+### Prerequisites
 
-**What it configures** (reads from `crash-control.json`):
+- An elevated (Administrator) PowerShell session. The script writes `HKLM:` registry values and the
+  `Win32_ComputerSystem` page-file setting but does not check elevation itself; without it, a needed registry or
+  page-file write fails and the run reports `success: false`.
+- Only with `-task` bit `0x01` or `0x02`: outbound HTTPS access to `fedorapeople.org` and to the hosts it redirects to.
+  The script downloads the current `virtio-win.iso` from
+  `https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/latest-virtio/virtio-win.iso`, following at most
+  four redirects itself and switching each `http://` location to `https://`.
 
-| Registry Key | Value | Why |
-|---|---|---|
-| `CrashDumpEnabled` | `7` (Automatic) | Kernel dump → MEMORY.DMP + Minidump. Blocked on KVM but needed for EventLog crash events |
-| `AutoReboot` | `0` | **Critical** — keeps VM frozen at BSOD so pipeline can detect and capture |
-| `AlwaysKeepMemoryDump` | `1` | Prevents Windows from auto-deleting MEMORY.DMP |
-| `Overwrite` | `1` | Overwrite previous dump |
-| `LogEvent` | `1` | Write crash event to System EventLog |
-| `DumpFile` | `%SystemRoot%\MEMORY.DMP` | Output path for kernel dump |
-| `MinidumpDir` | `%SystemRoot%\Minidump` | Minidump output directory |
-| `DedicatedDumpFile` | `C:\DedicatedDump.sys` | Bypass pagefile for crash staging |
+### Invocation and options
 
-**DedicatedDumpFile pre-allocation**: If `C:\DedicatedDump.sys` doesn't exist, the script pre-creates it using `fsutil file createnew` sized to `TotalPhysicalMemory + 1MB`. This file is used by Windows for crash dump staging instead of pagefile.
+```powershell
+# Crash-dump registry values and page file only (also the verification run after a restart)
+.\configure--OS.ps1
 
-**Reboot detection**: The script returns `rebootRequired=true` if any change requires a reboot (e.g., `CrashDumpEnabled` type change). Preflight will `Die` if reboot is pending — operator must do `virtctl stop && virtctl start` then re-run.
+# Also install the VirtIO storage drivers (0x01) and the QEMU Guest Agent (0x02)
+.\configure--OS.ps1 -task 0x03
+```
 
-**Output JSON**:
-```json
+If the execution policy blocks the direct call, run it under the execution policy approved for that guest.
+
+`-task` is an integer bit map (default `0x00`); other bits are ignored.
+
+| Bit       | Extra task                                                                                                                                                                                                                                                            |
+|-----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `0x01`    | Install the `viostor` (VirtIO block) and `vioscsi` (VirtIO SCSI) drivers from the ISO with `pnputil /add-driver <inf> /install`. The script looks for `<driver>\w11\amd64\<driver>.inf` first, then for the first `amd64` copy of that `.inf` anywhere on the ISO.    |
+| `0x02`    | Install `guest-agent\qemu-ga-x86_64.msi` from the ISO (`msiexec /i ... /quiet /norestart`), then require the `QEMU-GA` service, set it to start automatically, start it if needed and wait up to 30 seconds for it to run; the run fails if it does not.              |
+
+### What it does
+
+1. Reads the physical memory size and computes the page-file size: RAM + 257 MiB, rounded to whole MiB. The run fails
+   if the size cannot be read.
+2. Compares each `CrashControl` value (`HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl`) with the value below
+   and writes only those whose data differs:
+
+   | Value                  | Data                          | Type              |
+   |------------------------|-------------------------------|-------------------|
+   | `CrashDumpEnabled`     | `7` (automatic memory dump)   | `DWord`           |
+   | `AutoReboot`           | `0`                           | `DWord`           |
+   | `AlwaysKeepMemoryDump` | `1`                           | `DWord`           |
+   | `Overwrite`            | `1`                           | `DWord`           |
+   | `LogEvent`             | `1`                           | `DWord`           |
+   | `DumpFile`             | `%SystemRoot%\MEMORY.DMP`     | `ExpandString`    |
+
+3. Deletes `C:\DedicatedDump.sys` if it exists and removes the `DedicatedDumpFile` value.
+4. Turns off automatic page-file management (`Win32_ComputerSystem.AutomaticManagedPagefile`) and replaces
+   `PagingFiles` with the single entry `<system drive>\pagefile.sys <initial MiB> <maximum MiB>`, so page files on
+   other drives are dropped. Both sizes are at least the computed size; larger sizes of an existing system-drive entry
+   are kept. Nothing is written when the setting already matches.
+5. If nothing so far needs a restart, checks that the active page file on the system drive is at least the computed
+   size.
+6. With bit `0x01` or `0x02` set: downloads the ISO to `%TEMP%\virtio-win.iso` (replacing any file of that name),
+   mounts it, runs the selected installs, then dismounts and deletes it.
+7. With `0x02`: checks the `QEMU-GA` service as described above.
+
+The values are hard-coded in the script; it does not read `crash-control.json` or any other JSON configuration file.
+
+### Output
+
+Progress is written with `Write-Host`: section headers, a `Downloading ...` line and lines starting with `OK:` or
+`WARN:`. A failure is written as `FAIL: <message>` to the error stream. The last line, also written with
+`Write-Host`, is a compact JSON object (key order is not fixed):
+
+| Field         | Meaning                                                                                                   |
+|---------------|-----------------------------------------------------------------------------------------------------------|
+| `success`     | `false` when a step failed; the script then exits with status 1.                                          |
+| `needReboot`  | `true` when something the run changed or found needs a restart (see below).                               |
+| `note`        | ``Reboot and re-run WITHOUT `-task TASK` to verify.``, `All settings verified.`, or the failure message.  |
+
+Driver and MSI installation problems are reported as `WARN:` lines and do not set `success` to `false`. A download or
+mount failure, a missing `QEMU-GA` service, or a service that is not running within 30 seconds does.
+
+### Restart and re-run behavior
+
+The script never restarts Windows. `needReboot` is `true` when the run:
+- wrote a `CrashControl` value or removed `DedicatedDumpFile`,
+- could not delete `C:\DedicatedDump.sys` (it may be locked until the restart),
+- changed the page-file setting, or
+- found the active page file missing or smaller than the computed size.
+
+Golden-image workflow:
+1. Run `.\configure--OS.ps1`, with `-task` if the drivers or the guest agent are needed.
+2. If it reports `success: false`, fix the cause given in `note` and run it again with the same `-task`.
+3. If it reports `needReboot: true`, restart Windows yourself and run `.\configure--OS.ps1` again without `-task`.
+   The run is complete when it reports `success: true` and `needReboot: false` (`note`: `All settings verified.`).
+4. If a run after a restart still reports `needReboot: true`, its output shows why: `OK: <name> := <value>` or
+   `OK: Removed ...` for a registry change, and `WARN:` for a locked `C:\DedicatedDump.sys` or a page file that is not
+   active or too small. A page-file setting change prints no line of its own. A page file that stays inactive or too
+   small is reported on every run.
+
+Re-runs change only what differs: matching values are reported as `OK: <name> == <value>` and not written again.
+Every run with bit `0x01` or `0x02` set downloads the ISO again.
+
+### Limitations
+
+- A run without `-task` does not check the drivers or the `QEMU-GA` service.
+- Installer exit codes `1641` and `3010` are accepted as success and do not set `needReboot`.
+- Only `amd64` driver builds are looked for. The ISO is the current `latest-virtio` build, and the script checks no
+  checksum of it.
+- Values are compared by data only, so a value whose data already matches keeps its existing registry type.
+- At preflight time `configure-dumps.ps1` applies `crash-control.json`, which on this branch still lists
+  `DedicatedDumpFile` (see below). It writes the value back and creates `C:\DedicatedDump.sys` again, both of which
+  `configure--OS.ps1` removes. `configure-dumps.ps1` sets `rebootRequired` only for a `CrashDumpEnabled` change, so
+  preflight does not ask for a restart after re-adding them.
+
+---
+
+## `configure-dumps.ps1`
+
+**Purpose**: Apply the recommended crash-dump settings from `crash-control.json` before a crash test, or with
+`-VerifyOnly` only report them.
+
+**Called by**: `preflight-rhov.sh`, which uploads the script and `crash-control.json` to `C:\Windows\Temp\` and runs
+it with `-DataFile C:\Windows\Temp\crash-control.json`. `BSOD_DET__CONFIGURE__DUMPS` and
+`BSOD_DET__CRASH_CONTROL__FILE` override the two host paths.
+
+**Parameters**:
+- `-DumpType <name>`: a key of `crashDumpTypes` in `crash-control.json`; defaults to `recommended.crashDumpType`.
+  An unknown name exits with status 2.
+- `-VerifyOnly`: report the live values without writing anything (`applied` is `null`, `rebootRequired` is `false`).
+- `-DataFile <path>`: path to `crash-control.json`; required when the script is staged outside the repository layout.
+
+Exit statuses 2 and 3 print `{ "ok": false, "error": ..., "script": "configure-dumps.ps1" }`; other errors, such as a
+missing data file, stop with a PowerShell error and no JSON.
+
+**What it writes** (without `-VerifyOnly`; requires Administrator, otherwise exits with status 3): every value in
+`recommended.values`, strings as `ExpandString` and numbers as `DWord`, with `CrashDumpEnabled` taken from the
+selected dump type. If `DedicatedDumpFile` is set and the file does not exist, it creates the file with
+`fsutil file createnew`, sized at RAM + 1 MiB (16 GiB if the RAM size cannot be read); the `fsutil` exit status is
+not checked.
+
+Values from `crash-control.json` on this branch, compared with `configure--OS.ps1`:
+
+| Value                     | `crash-control.json` (`configure-dumps.ps1`)  | `configure--OS.ps1`                       |
+|---------------------------|-----------------------------------------------|-------------------------------------------|
+| `CrashDumpEnabled`        | `7` (`automatic`)                             | `7`                                       |
+| `AutoReboot`              | `0`                                           | `0`                                       |
+| `AlwaysKeepMemoryDump`    | `1`                                           | `1`                                       |
+| `Overwrite`               | `1`                                           | `1`                                       |
+| `LogEvent`                | `1`                                           | `1`                                       |
+| `DumpFile`                | `%SystemRoot%\MEMORY.DMP`                     | `%SystemRoot%\MEMORY.DMP`                 |
+| `MinidumpDir`             | `%SystemRoot%\Minidump`                       | Not managed                               |
+| `DedicatedDumpFile`       | `C:\DedicatedDump.sys` (file pre-created)     | Removed, file deleted                     |
+| Page file                 | Not changed                                   | `pagefile.sys` of at least RAM + 257 MiB  |
+
+**Reboot detection**: `rebootRequired` is `true` only when `CrashDumpEnabled` changed. Preflight stops when it is
+`true` and asks for `virtctl stop` and `virtctl start` followed by a re-run.
+
+**Page file**: `pageFile.adequate` is `true` whenever the `DedicatedDumpFile` value is set, whether or not the file
+exists. Otherwise it is `false` without a `PagingFiles` entry; for the `complete` dump type it requires a maximum size
+of at least RAM + 1 MiB, and for the
+other dump types any entry is enough. Preflight requires `ok`, `matchesRecommended`, `current.AutoReboot == 0`,
+`pageFile.adequate` and `rebootRequired == false`.
+
+**Output JSON** (abridged):
+```
 {
   "ok": true,
+  "action": "applied",
+  "requestedDumpType": "automatic",
+  "applied": { "CrashDumpEnabled": 7, ... },
+  "current": { "CrashDumpEnabled": 7, "AutoReboot": 0, ... },
   "matchesRecommended": true,
   "rebootRequired": false,
-  "action": "applied",
-  "current": { "CrashDumpEnabled": 7, "AutoReboot": 0, ... },
-  "pageFile": { "adequate": true, "configured": "..." }
+  "pageFile": { "configured": "...", "adequate": true }
 }
 ```
 
-**Pagefile note**: Preflight requires `pageFile.adequate=true`. With `DedicatedDumpFile` configured this is satisfied without `pagefile.sys`. The pagefile block was removed from configure-dumps.ps1 because `pagefile.sys` cannot be reliably created on KVM with VirtIO Balloon (Windows Server 2022 lazy pagefile allocation defers creation until memory pressure — which rarely occurs on VMs with ≥16GB RAM).
-
 ---
 
-## Platform Limitations (KVM + VirtIO)
+## Guest-agent communication
 
-| Artifact | Status | Reason |
-|---|---|---|
-| `System.evtx` | ✅ Extracted | Offline NTFS read via guestfish |
-| `Application.evtx` | ✅ Extracted | Offline NTFS read via guestfish |
-| `vm-memory.elf.tar.gz` | ✅ Captured | KubeVirt virtctl memory-dump — always works |
-| `MEMORY.DMP` (on-disk) | ⚠️ Zero-filled on VirtIO | viostor (virtio-blk) and vioscsi (virtio-scsi) fail in crash dump miniport mode — `StorPortGetUncachedExtension` returns error ([issue #1629](https://github.com/virtio-win/kvm-guest-drivers-windows/issues/1629)). Expected to work with SATA (storahci.sys — inbox driver) |
-| `Minidump/*.dmp` | ⚠️ Empty on VirtIO | Same StorPort miniport failure. Infrastructure ready (pagefile.sys pre-created in golden image); blocked only by VirtIO driver issue |
-| `vm-memory-windows.dmp` | ❌ Not in pipeline | elf2dmp conversion disabled (17GB — developer runs offline) |
-
-**Why MEMORY.DMP is zero-filled on VirtIO**:
-- Windows crash dump miniport mode calls `StorPortGetUncachedExtension` for DMA buffer allocation
-- Both viostor (virtio-blk) and vioscsi (virtio-scsi) return `SP_RETURN_ERROR` at this call
-- Crash dump write is abandoned — DedicatedDump.sys pre-allocated but never written
-- This is a StorPort miniport architecture limitation, not a driver bug per se
-- vioscsi had equivalent fixes in PR #110 (2017) and PR #811 (2022); viostor was never audited
-- **Workaround**: `vm-memory.elf.tar.gz` (hypervisor-level ELF dump) provides equivalent forensic value; convert offline with `elf2dmp`
-
----
-
-## Golden Image Requirements
-
-Use the provided scripts to set up the VM **before sealing the image**. Requires one reboot after applying.
-
-**Scripts** (in `src/scripts/guest/`):
-
-| Script | When to run | Purpose |
-|---|---|---|
-| `golden-image-pre-reboot.ps1` | Before reboot | Install QGA + pvpanic, disable recovery, set crash dump registry, pre-allocate DedicatedDump.sys + pagefile.sys |
-| `golden-image-post-reboot.ps1` | After reboot | Verify all 8 settings are active in running kernel — must all pass before sealing |
-
-**Run as Administrator**:
-```powershell
-# Step 1 — pre-reboot setup (auto-reboots at end)
-.\golden-image-pre-reboot.ps1
-
-# Step 2 — post-reboot verification
-.\golden-image-post-reboot.ps1
-# All checks passed — safe to seal the golden image.
-```
-
-**Download note**: Use `.NET WebClient` instead of `curl.exe` or BITS (both fail in VM context):
-```powershell
-$wc = New-Object System.Net.WebClient
-$wc.DownloadFile("https://...", "C:\Temp\virtio-win.iso")
-```
-
-**At pipeline runtime**, `configure-dumps.ps1` finds settings already in place → `rebootRequired=false` → preflight passes cleanly.
-
----
-
-## Guest-Agent Communication
+How `preflight-rhov.sh` runs `configure-dumps.ps1`:
 
 ```
 host: guest-agent.py psfile configure-dumps.ps1 --companion crash-control.json C:\Windows\Temp\crash-control.json -- -DataFile C:\Windows\Temp\crash-control.json
@@ -113,36 +204,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Windows\Temp\configur
 stdout/stderr captured → returned to host
 ```
 
-Scripts run as `NT AUTHORITY\SYSTEM` — full Windows privilege, no interactive input.
-
-## Registry Reference
-
-**CrashControl** (`HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl`):
-
-| Key | Type | Pipeline value |
-|---|---|---|
-| `CrashDumpEnabled` | DWORD | `7` (Automatic) |
-| `AutoReboot` | DWORD | `0` |
-| `AlwaysKeepMemoryDump` | DWORD | `1` |
-| `Overwrite` | DWORD | `1` |
-| `LogEvent` | DWORD | `1` |
-| `DumpFile` | ExpandString | `%SystemRoot%\MEMORY.DMP` |
-| `MinidumpDir` | ExpandString | `%SystemRoot%\Minidump` |
-| `DedicatedDumpFile` | ExpandString | `C:\DedicatedDump.sys` |
-
-**CrashDumpEnabled values**:
-
-| Value | Name | Behavior |
-|---|---|---|
-| `0` | None | No dump |
-| `1` | Complete | Full RAM — needs pagefile ≥ RAM (blocked on KVM) |
-| `2` | Kernel | Kernel pages only — needs pagefile (blocked on KVM) |
-| `3` | Small/Minidump | 256KB — needs pagefile (blocked on KVM) |
-| `7` | **Automatic** | Like kernel, Windows manages pagefile size — **pipeline default** |
-| `11` | Filtered | Variable — needs DedicatedDumpFile |
+Scripts run this way run as `NT AUTHORITY\SYSTEM`: full Windows privilege, no interactive input.
 
 ## Related
 
-- `crash-control.json` — Recommended values database (`src/data/`)
-- `guest-agent.py` — Execution tunnel (`src/scripts/host/`)
-- `preflight-rhov.sh` — Calls configure-dumps.ps1 and validates output (`src/scripts/host/`)
+- `src/data/crash-control.json`: recommended values read by `configure-dumps.ps1`.
+- `src/scripts/host/guest-agent.py`: execution tunnel.
+- `src/scripts/host/preflight-rhov.sh`: runs `configure-dumps.ps1` and validates its output.
