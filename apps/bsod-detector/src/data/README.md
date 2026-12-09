@@ -12,8 +12,8 @@ copy elsewhere has to be kept in sync by hand. Paths are relative to `apps/bsod-
 | `event-sources.json` | Crash-relevant Windows event log entries | Reference data only; not read at run time |
 | `host-signals.json` | Host-side kernel-log patterns and Hyper-V enlightenments | Read by `src/scripts/host/collect-host-signals.sh` (host only) |
 
-The golden-image scripts read none of these files: neither `golden-image-pre-reboot.ps1` and
-`golden-image-post-reboot.ps1` on this branch nor `configure--OS.ps1` proposed in pull request #10; see
+The golden-image configuration script `src/scripts/guest/configure--OS.ps1` reads none of these files, and neither
+did the `golden-image-pre-reboot.ps1` and `golden-image-post-reboot.ps1` scripts it replaced; see
 [Windows guest configuration](#windows-guest-configuration).
 
 ## Files
@@ -81,20 +81,14 @@ domain XML.
 
 ## Windows guest configuration
 
-Configuring the golden image is separate from this data: none of the golden-image scripts below
-(`golden-image-pre-reboot.ps1`, `golden-image-post-reboot.ps1`, `configure--OS.ps1`) reads `crash-control.json` or
-any other file in this directory, so their values have to be kept in sync with `crash-control.json` by hand, and no
-test compares them.
+Configuring the golden image is separate from this data: `src/scripts/guest/configure--OS.ps1` does not read
+`crash-control.json` or any other file in this directory, so its values have to be kept in sync with
+`crash-control.json` by hand, and no test compares them. See [`src/scripts/guest/README.md`](../scripts/guest/README.md)
+for how to run it.
 
-**On this branch:** `src/scripts/guest/golden-image-pre-reboot.ps1` writes its own `CrashControl` values and
-`src/scripts/guest/golden-image-post-reboot.ps1` checks its own expected values. They do not match this table: the
-pre-reboot script sets and the post-reboot script requires `DedicatedDumpFile`, and the pre-reboot script also writes
-`MinidumpDir` and creates a fixed 4096 MB page file, so an image they prepare does not meet this policy.
-
-**Proposed in [pull request #10](https://github.com/redhat-chai-bot/RedHatQE_OpenShift-LP-QE--Tools/pull/10)**, which
-is not part of this branch: `src/scripts/guest/configure--OS.ps1` replaces both scripts. It runs standalone inside the
-Windows guest, by hand, and can be run again: matching registry and page-file values are left as they are. As
-proposed there:
+**Current:** `configure--OS.ps1` replaced the separate pre-reboot and post-reboot golden-image scripts in
+[pull request #10](https://github.com/redhat-chai-bot/RedHatQE_OpenShift-LP-QE--Tools/pull/10). It runs standalone
+inside the Windows guest, by hand, and can be run again: matching registry and page-file values are left as they are.
 - It reads no JSON configuration file, including those in this directory; its values are hard-coded in the script.
   Its only JSON is the one-line result object (`success`, `needReboot`, `note`) it prints.
 - Those values match `recommended.values` in `crash-control.json`: `CrashDumpEnabled` 7, `AutoReboot` 0,
@@ -110,15 +104,20 @@ proposed there:
   restart to verify. With `-task` it can also install the VirtIO storage drivers and the QEMU Guest Agent from the
   latest virtio-win ISO.
 
-A change to `recommended.values` or `recommended.absentValues` needs the same change in whichever golden-image
-configuration script is used, and a page-file rule change must be made in that script and in the validator code.
-The validator checks a guest against `crash-control.json`, not against any configuration script, regardless of how
-the guest was configured.
+**Before pull request #10 (historical):** `golden-image-pre-reboot.ps1` wrote its own `CrashControl` values and
+`golden-image-post-reboot.ps1` checked its own expected values. They did not match this table: the pre-reboot script
+set and the post-reboot script required `DedicatedDumpFile`, and the pre-reboot script also wrote `MinidumpDir` and
+created a fixed 4096 MB page file, so an image they prepared did not meet this policy.
 
-**Separate pull requests:** pull request #10 is separate from #8 and #39. The validator's comments and the
-preflight's guest-agent messages still name `golden-image-pre-reboot.ps1` and `golden-image-post-reboot.ps1`, which
-pull request #10 removes; none of pull requests #8, #39 or #10 connects `configure--OS.ps1` to the validator or to
-the preflight.
+A change to `recommended.values` or `recommended.absentValues` needs the same change in `configure--OS.ps1`, and a
+page-file rule change must be made in that script and in the validator code. The validator checks a guest against
+`crash-control.json`, not against any configuration script, regardless of how the guest was configured.
+
+**Separate pull requests:** pull request #10 is merged into this branch's base; pull requests #8 and #39 are separate
+and still open. The validator's comments in pull request #8 still name the removed `golden-image-pre-reboot.ps1` and
+`golden-image-post-reboot.ps1`. The preflight in pull request #39 names `configure--OS.ps1` only as the place where
+the QEMU Guest Agent is installed; neither pull request runs `configure--OS.ps1` or compares its values with the
+validator's.
 
 ## Validation
 
