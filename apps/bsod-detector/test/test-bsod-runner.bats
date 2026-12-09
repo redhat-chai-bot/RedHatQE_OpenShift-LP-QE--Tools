@@ -82,12 +82,14 @@ printf 'guest-agent-env pod=%s domain=%s\n' "${BSOD_DET__POD__NAME:-}" "${BSOD_D
 cleanState='{"memory":false,"minidumpCount":0}'
 case "$1" in
   ping) echo '{}' ;;
-  psfile) echo '{"ok":true,"matchesRecommended":true,"current":{"AutoReboot":0},"pageFile":{"adequate":true},"rebootRequired":false}' ;;
+  psfile)
+    # The read-only validate-crash-settings.ps1 result preflight accepts; nothing is staged or changed.
+    echo '{"script":"validate-crash-settings.ps1","action":"validated","ok":true,"matchesRecommended":true,"current":{"AutoReboot":0},"pageFile":{"adequate":true}}' ;;
   exec)
     if [[ "$*" == *Remove-Item* ]]; then [[ -z "${CLEAN_EXIT:-}" ]] || exit "$CLEAN_EXIT"; printf '%s\n' "${CLEAN_STATE:-$cleanState}"
     elif [[ "$*" == *notMyFault=* ]]; then
-      printf '{"windows":true,"dumpParent":true,"minidumpParent":true,"notMyFault":%s}\n' "${GUEST_NMF:-true}"
-    elif [[ "$*" == *Get-ChildItem* ]]; then echo '[]'
+      printf '{"windows":true,"dumpParent":true,"notMyFault":%s}\n' "${GUEST_NMF:-true}"
+    elif [[ "$*" == *MEMORY.DMP* ]]; then echo '[]'
     else echo "unexpected guest-agent exec: $*" >&2; exit 91
     fi ;;
   exec-crash)
@@ -108,7 +110,7 @@ EOF
 printf 'blocked curl %s\n' "$*" >> "$CALL_LOG"
 exit 97
 EOF
-  # Only the Python modules preflight imports are faked; every other python3 call runs the real interpreter.
+  # Every python3 call runs the real interpreter; the two module probes earlier preflights ran are answered here.
   cat > "$mockBin/python3" <<'EOF'
 #!/usr/bin/env bash
 if [[ "${1:-}" == -c && ( "${2:-}" == 'import Evtx.Evtx' || "${2:-}" == 'import volatility3' ) ]]; then exit 0; fi

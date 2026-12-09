@@ -37,8 +37,8 @@ its `intentional`-mode dump cleanup and NotMyFault start.
 
 ### `bsod-watcher.sh`
 
-**Purpose**: Passive crash watcher started by `bsod-runner.sh` with `--metadata` and `--ready-file`; without `--metadata` it runs
-`preflight-rhov.sh` itself. Run `bsod-watcher.sh --help` for the options.
+**Purpose**: Passive crash watcher started by `bsod-runner.sh` with `--metadata` and `--ready-file`; without `--metadata` it
+runs `preflight-rhov.sh` itself. Run `bsod-watcher.sh --help` for the options.
 
 - Reaches the guest only through `bridge--host-guest.py` next to it, and stops at startup when that file is missing.
 - Arms with one bridge ping and a KubeVirt `Panicked` event watch, then writes the run ID to `--ready-file`.
@@ -56,8 +56,8 @@ its `intentional`-mode dump cleanup and NotMyFault start.
 **Purpose**: QEMU Guest Agent bridge with `ping`, `exec`, `put` and `psfile` and no crash launcher. Run
 `bridge--host-guest.py --help` for the target settings and exit statuses.
 
-- The target comes from `BSOD_DET__NS` (or `BSOD_DET__NAMESPACE`), `BSOD_DET__VM__NAME` and `BSOD_DET__POD__NAME`, validated before
-  any `oc` call; the domain is always `<ns>_<vm>` and nothing is discovered.
+- The target comes from `BSOD_DET__NS` (or `BSOD_DET__NAMESPACE`), `BSOD_DET__VM__NAME` and `BSOD_DET__POD__NAME`, validated
+  before any `oc` call; the domain is always `<ns>_<vm>` and nothing is discovered.
 - `psfile` adds no `-ExecutionPolicy` override, so the guest's configured policy applies.
 - `preflight-rhov.sh` and `watch-crash.sh` use it instead of `guest-agent.py` when `BSOD_DET__GUEST_AGENT__BIN` names it.
   `bsod-runner.sh` reads that variable too, so do not point it at the bridge for an `intentional` run: the bridge has no
@@ -118,85 +118,119 @@ evidence-summary.json        (final pipeline verdict)
 
 ### `preflight-rhov.sh`
 
-**Purpose**: Fail-closed pre-run validation. Every check is a hard `Die` — no partial arming allowed.
+**Purpose**: Fail-closed check before a watcher is armed or a crash is injected. Every failed check stops the script with
+`preflight-rhov: ERROR: [<phase>] <message>`, which appears in the xtrace output on stderr, and a nonzero exit. On success
+it writes the recovery metadata that `bsod-watcher.sh`, `watch-crash.sh` and `extract--guest-os--crash-info.sh` read.
 
-**All checks performed (in order)**:
+**Usage**:
 
-**1. Input validation**
-- `--ns`, `--vm`, `--out`, `--metadata`, `--run-id` all required
-- `runId` must match DNS label pattern `^[a-zA-Z0-9][a-zA-Z0-9._-]{5,80}$`
-- `ns`, `vm`, `snapClass`, `memoryPvc` must be valid Kubernetes DNS labels
-- Recovery image must be digest-pinned (`@sha256:[64 hex chars]`)
-- Evidence volume kind must be `pvc`, `network`, or `csi` (hostPath/emptyDir forbidden)
-- Evidence storage ID must be stable (alphanumeric + safe chars)
-- Snapshot class required; memory dump PVC is **auto-created if missing**
-- `BSOD_DET__COMMAND__TIMEOUT` must be a positive integer
+```
+preflight-rhov.sh --ns NS --vm VM --out RUN_DIR --metadata FILE --run-id ID \
+    --evidence-mount MOUNT --evidence-volume-kind pvc|network|csi --evidence-storage-id ID \
+    --snap-class CLASS --recovery-image IMAGE@sha256:DIGEST --memory-dump-pvc PVC [--disk-target vda] [--require-trigger]
+```
 
-**2. Helper scripts present**
-- All pipeline helpers must exist and be readable: `guest-agent.py`, `reliability.py`, `extract--guest-os--crash-info.sh`, `collect-host-signals.sh`, `parse-dump-header.sh`
-- Guest config inputs must exist: `configure-dumps.ps1`, `crash-control.json`
+Callers: `../bsod-pipeline/bsod-runner.sh` (with `--require-trigger` in `intentional` mode), and `bsod-watcher.sh` or
+`watch-crash.sh` when started without `--metadata`. Each creates `RUN_DIR` inside the evidence directory before it calls
+preflight.
 
-**3. Evidence mount validation**
-- Evidence root must be an existing non-symlink directory
-- Filesystem must not be ephemeral (`overlay`, `tmpfs`, `ramfs`, `rootfs` all forbidden)
-- Network kind requires a network filesystem (`nfs`, `cifs`, `ceph`, etc.)
-- Evidence PVC must be `Bound` and `Filesystem` mode
-- Run output dir must be a unique direct child of evidence root (not nested)
-- Run output basename must equal the run ID
-- Run output dir must be empty (no stale artifacts)
+**Prerequisites**:
+- Local tools: `oc`, `virtctl` (with `memory-dump get` and `memory-dump download`), `jq`, `python3`, `sha256sum`, `findmnt`,
+  `timeout`, `realpath`, `sync`.
+- Host helpers in this directory, the ones the watchers run: readable `guest-agent.py` and `reliability.py` (preflight also
+  runs both), and executable `extract--guest-os--crash-info.sh` and `collect-host-signals.sh` (run after a crash). They are required
+  even when `BSOD_DET__GUEST_AGENT__BIN` or the watcher's `BSOD_DET__HOST_SIGNALS__BIN` replaces one of them.
+- Guest inputs: `validate-crash-settings.ps1` and `src/data/crash-control.json`.
+- Cluster: a running VMI whose VM has `runStrategy: Manual`, one running `virt-launcher` Pod, a Block-mode guest PVC, a snapshot
+  class whose driver matches the guest PVC provisioner, the VolumeSnapshot API, and the RBAC permissions listed in the script.
+- Recovery image: the probe Pod sets `runAsNonRoot` without a user ID, so the image must run as a non-root user, or the namespace
+  must assign one (as the OpenShift `restricted-v2` SCC does). Otherwise the container does not start and the probe times out
+  after 120 s.
+- Guest: a golden image with a responding QEMU guest agent (`configure--OS.ps1 -task 0x02` installs and verifies it) and crash
+  settings that already match `crash-control.json`.
 
-**4. VM and VMI state**
-- VM `runStrategy` must be `Manual` (not `Always` — would auto-restart after BSOD)
-- Exactly one running `virt-launcher` pod must exist for the VM
-- Guest PVC must be `Block` mode with storage class and size (required for snapshot recovery)
-- **Memory dump PVC auto-creation**: If the named memory-dump PVC doesn't exist, preflight creates it with:
-  - Size: **same as guest disk PVC** (dynamically detected)
-  - Storage class: **same as guest disk PVC** (dynamically detected)
-  - Access mode: `ReadWriteOnce`, `Filesystem` mode
-  - Waits up to 120 seconds for the new PVC to bind before continuing
-- Snapshot class driver must match the guest PVC provisioner
+**Guest validator**: preflight runs the read-only `src/scripts/guest/validate-crash-settings.ps1`, which replaced
+`configure-dumps.ps1`. It compares the live crash settings with `crash-control.json` and changes nothing; it has no option
+to download, stage or run any program. There is no fallback to `configure-dumps.ps1`, which changed guest settings.
+`BSOD_DET__CONFIGURE__DUMPS` is only a deprecated alias for the validator path, and a file with any other name is refused.
 
-**5. Recovery image capability probe**
-- Creates a temporary pod from the recovery image
-- Runs `bash -c 'guestfish --version'` to verify the image has the `bash+guestfish-v1` contract
-- Pod must complete with `Succeeded` — die if `Failed` or timeout
+**Input discovery**: input files are found by name, so preflight does not hardcode which directory each one is in.
+`validate-crash-settings.ps1`, `crash-control.json`, `guest-agent.py` and `reliability.py` are looked up in
+`src/scripts/guest`, `src/scripts/host`, `src/scripts/bsod-pipeline` (skipped when absent) and `src/data`. Exactly one regular
+file must match; a missing file or a name found in more than one directory is fatal.
 
-**6. QGA liveness**
-- QGA ping via `guest-agent.py ping` — 5 retries × 3s sleep
-- Die if all retries fail (VM not ready for crash injection)
+**Phases (in order)**:
 
-**7. Guest crash dump configuration**
-- Upload `configure-dumps.ps1` + `crash-control.json` to VM via guest-agent
-- Run `configure-dumps.ps1 -DataFile crash-control.json`
-- Die if output fails any of:
-  - `ok == true` — script ran successfully
-  - `matchesRecommended == true` — all registry values match expected
-  - `current.AutoReboot == 0` — VM will stay frozen after BSOD
-  - `pageFile.adequate == true` — DedicatedDumpFile or pagefile is adequate
-  - `rebootRequired == false` — no pending reboot needed; if true, do `virtctl stop && virtctl start`
+| Phase | Checks | Side effects |
+|---|---|---|
+| `args`, `tools`, `config` | Known flags; required tools; required values; run ID format; DNS-label names; evidence kind and storage ID; recovery image digest pin; `BSOD_DET__EVIDENCE__MIN_FREE_GIB` format; validator override name | None |
+| `local-inputs` | Watcher helpers in this directory (see Prerequisites); input discovery (above); `virtctl memory-dump` support | None |
+| `evidence-storage` | Evidence directory exists and is not a symlink. Without the identity marker (below): the filesystem that contains it (`findmnt -T`) is not `overlay`, `tmpfs`, `ramfs` or `rootfs`, is a network filesystem for kind `network`, and has at least the free-space floor available | None |
+| `run-output` | `--out` resolves to a direct child of the evidence directory named after the run ID; checked before it is created. It must then be empty and writable | Creates `RUN_DIR` if missing, sets it to `0700`, writes and removes a durability probe file |
+| `vm` | VM `runStrategy: Manual`; VMI `Running`; one running launcher Pod; the libvirt disk maps to exactly one PVC (`reliability.py map-disk`); guest PVC is Block mode with a storage class and size | Temporary local files, removed on exit |
+| `storage` | Evidence PVC (unless kind `network` with the identity marker) and memory-dump PVC are Bound and Filesystem mode; memory-dump PVC differs from the guest PVC; snapshot driver matches the provisioner; VolumeSnapshot API present | Creates a missing PVC (ReadWriteOnce, guest storage class; evidence `BSOD_DET__EVIDENCE__STORAGE_SIZE`, memory-dump guest disk size) and waits up to 120 s for it to bind |
+| `rbac` | `oc auth can-i` in the VM namespace: first `create` on the `pods/portforward` subresource (see Port-forward permission), then the VM, Pod, event, PVC and VolumeSnapshot permissions listed in the script | None |
+| `recovery-image` | A probe Pod checks the recovery image for `bash` and `guestfish`, runs `guestfish --version` and must succeed within 120 s | Temporary Pod (restricted profile: non-root, `RuntimeDefault` seccomp, no privilege escalation, read-only root filesystem, all capabilities dropped, no service-account token), deleted afterwards and on exit |
+| `guest` | QEMU guest agent answers one of 5 pings; validator JSON is exactly one document with `script`, `action: validated`, `ok`, `matchesRecommended`, `pageFile.adequate` true and `current.AutoReboot` 0; with `--require-trigger`, `C:\Temp\nmf\notmyfaultc64.exe` already present (checked only; preflight never downloads, stages or runs it); `C:\Windows` present; `MEMORY.DMP` inventory | Uploads the validator and `crash-control.json` to `C:\Windows\Temp` |
+| `metadata` | All metadata fields present | Writes `--metadata` (mode `0600`, through a temporary file) |
 
-**8. Guest path verification**
-- `C:\Windows` exists
-- `C:\Windows\Minidump` exists
-- If `--require-trigger`: `C:\Temp\nmf\notmyfaultc64.exe` exists (NotMyFault binary)
+Preflight does not change the VM lifecycle, guest registry, page file or guest agent, and does not reboot the guest.
 
-**9. Pre-crash dump inventory**
-- Records all existing dump files (`MEMORY.DMP`, `Minidump\*.dmp`) with path/size/mtime
-- Stored in `recovery-metadata.json` as `preCrashInventory` for post-crash comparison
+**Plain evidence directory**: the evidence directory no longer has to be a mount point. For kinds `pvc` and `csi` the kind is
+recorded as declared; only kind `network` is checked against the filesystem type. Unless the identity marker is present with
+kind `network`, a PVC named after `--evidence-storage-id` must still be Bound in the VM namespace, and preflight creates it when
+it is missing. That PVC is not what backs the local evidence directory.
 
-**10. Generate recovery-metadata.json**
-Writes all collected VM/storage/config data needed by downstream scripts.
+**Identity marker (test mode)**: when `<evidence directory>/.bsod-storage-identity` is a regular file whose content equals
+`--evidence-storage-id`, the `findmnt`, filesystem type and free-space checks are skipped and the metadata records a fixed test
+filesystem.
 
-**Environment Variables**:
+**Port-forward permission**: `bsod-watcher.sh` and `watch-crash.sh` download the memory dump with `virtctl vmexport download
+--port-forward -n <namespace>`, which opens a port-forward to the export server Pod: a request to that Pod's `portforward`
+subresource in the VM namespace. Preflight checks it with `oc auth can-i create pods --subresource=portforward -n <namespace>`;
+written as `pods/portforward`, `auth can-i` would check a Pod named `portforward` instead. A denial stops preflight in the
+`rbac` phase, before the probe Pod and any guest call, with an error naming the subresource and the namespace. The check is a
+self access review only. It does not open a port-forward, create an export or grant anything, and it does not check the other
+access the download uses (reading the VirtualMachineExport, its Service and its token Secret, listing Pods), that the export
+server Pod is reachable, or the `get` verb that WebSocket port-forward requests are authorized with on clusters without the
+`AuthorizePodWebsocketUpgradeCreatePermission` feature gate (on by default from Kubernetes 1.35).
 
-| Variable | Purpose |
-|---|---|
-| `BSOD_DET__MEMORY__DUMP_PVC` | Memory dump PVC name |
-| `BSOD_DET__SNAPSHOT__CLASS` | Storage snapshot class |
-| `BSOD_DET__COMMAND__TIMEOUT` | Command timeout (default: 30s) |
-| `BSOD_DET__PREFLIGHT__TIMEOUT` | Not read by preflight: its caller's timeout for the whole run (`bsod-runner.sh` 1800s; a watcher that runs preflight itself 300s) |
+**Recovery image**: `--recovery-image` (or `BSOD_DET__RECOVERY__IMAGE`) must be digest-pinned: it must end in
+`@sha256:<64 hex digits>`, optionally after a tag (`IMAGE:TAG@sha256:DIGEST`, the form that `bsod-runner.sh`
+passes by default). Any other reference, such as a tag alone, is refused in the `config` phase, before any cluster call or
+file change. It is used only for the probe Pod and recorded unchanged in the metadata. Offline extraction selects its own image
+(`BSOD_DET__GUEST_FS__CTR_IMG`).
 
-**Output**: `recovery-metadata.json` — VM name, namespace, pod, domain, PVC names, storage class, storage size, volume mode, recovery image digest, armed epoch, pre-crash dump inventory, evidence mount details
+**Environment variables**:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `BSOD_DET__EVIDENCE__MOUNT`, `BSOD_EVIDENCE_VOLUME_KIND`, `BSOD_DET__EVIDENCE__STORAGE_ID` | — | Defaults for `--evidence-mount`, `--evidence-volume-kind`, `--evidence-storage-id` |
+| `BSOD_DET__SNAPSHOT__CLASS`, `BSOD_DET__RECOVERY__IMAGE`, `BSOD_DET__MEMORY__DUMP_PVC` | — | Defaults for `--snap-class`, `--recovery-image`, `--memory-dump-pvc` |
+| `BSOD_DET__EVIDENCE__MIN_FREE_GIB` | `20` | Free-space floor in GiB, a whole number from 0 to 999999 (0 disables the floor) |
+| `BSOD_DET__EVIDENCE__STORAGE_SIZE` | `200Gi` | Size of an evidence PVC that preflight creates |
+| `BSOD_DET__VALIDATE__CRASH_SETTINGS` | found by name | Guest validator path; the file must be named `validate-crash-settings.ps1` |
+| `BSOD_DET__CONFIGURE__DUMPS` | — | Deprecated alias for `BSOD_DET__VALIDATE__CRASH_SETTINGS` (same name rule) |
+| `BSOD_DET__CRASH_CONTROL__FILE` | found by name | `crash-control.json` path |
+| `BSOD_DET__GUEST_AGENT__BIN` | `python3 guest-agent.py` | Guest-agent command (tests use a stub) |
+
+For `guest-agent.py`, preflight exports `BSOD_DET__NAMESPACE`, `BSOD_DET__VM__NAME`, `BSOD_DET__POD__NAME` and
+`BSOD_DET__DOMAIN__NAME`, the same variables `watch-crash.sh` exports.
+
+**Output**: the `--metadata` file (schema 2): `runId`, `outputDir`, `namespace`, `vm`, `launcherPod`, `domain`, `node`,
+`guestPvc`, `diskName`, `diskTarget`, `memoryDumpPvc`, `snapshotClass`, `storageClass`, `storageProvisioner`, `storageSize`,
+`volumeMode`, `recoveryImage`, `recoveryImageContract` (`bash+guestfish-v1`), `armedEpoch`, `preCrashInventory` (`MEMORY.DMP`
+only) and `evidenceMount` (`target`, `source`, `fsType`, `device`, `kind`, `id`). `evidenceMount.target` is the mount point that
+contains the evidence directory, which can be a parent of it.
+
+**Isolated tests**: the preflight cases in `test/test-rhov-reliability.bats` use stubbed `oc`, `virtctl`, `findmnt` and
+guest-agent commands and an inert validator placeholder, and do not contact a cluster or a guest. Most cases run the in-tree
+script, so they also find the checkout's real helpers and `crash-control.json` by name. The discovery and helper cases use a
+temporary app tree of placeholder files. Run them from `apps/bsod-detector` with:
+
+```
+bats --filter preflight test/test-rhov-reliability.bats
+```
 
 ---
 
@@ -375,7 +409,7 @@ guest-agent.py <cmd>
 |---|---|
 | `intentional-rhov` | screenshot, memory, log, json |
 | `natural-rhov` | screenshot, memory, evtx, log, json, checksums |
-| `rhov-snapshot-recovery` | memory, evtx, log, json, checksums |
+| `rhov-snapshot-recovery` | memory, evtx, json, checksums |
 
 **Note**: `dump` is not a required type in these modes. The current extractor does not extract dumps; this policy is not a platform-availability guarantee.
 
@@ -392,8 +426,10 @@ guest-agent.py <cmd>
 ```
 ../bsod-pipeline/bsod-runner.sh --mode intentional <crashType>
   ├─ preflight-rhov.sh --require-trigger
+  │    ├─ Evidence directory, run output, VM, storage, RBAC and recovery-image probe checks
   │    ├─ QGA ping (5 retries)
-  │    ├─ configure-dumps.ps1 → verify rebootRequired=false
+  │    ├─ validate-crash-settings.ps1 (read-only) → settings and page file match crash-control.json
+  │    ├─ --require-trigger: C:\Temp\nmf\notmyfaultc64.exe already present (checked only, never staged)
   │    └─ write recovery-metadata.json
   │
   ├─ Clear and verify stale guest dumps
@@ -431,36 +467,26 @@ All variables follow Red Hat Chaos Team naming: `BSOD_DET__[<COMPONENT>__]<NAME>
 
 ### preflight-rhov.sh
 
-**Purpose**: Fail-closed pre-run validation. Every check is a hard `Die` — no partial arming allowed.
+**Purpose**: Fail-closed pre-run validation (see the `preflight-rhov.sh` section above for phases, inputs and outputs).
 
 #### Helper Functions
 
 | Function | Purpose |
 |----------|---------|
-| `Die()` | Print fatal error to stderr and exit with code 1 |
-| `RequireCommand()` | Check if command exists in PATH; die if missing |
-| `ValidName()` | Validate Kubernetes DNS label format (alphanum, hyphens, lowercase) |
-| `RunTimed()` | Execute command with timeout; TERM after N seconds, KILL after 5 more |
-| `Oc()` | Wrapper around kubectl/oc with automatic command and request timeouts |
-| `Cleanup()` | Exit trap: delete temporary probe pod, clean temp directory |
-| `OnSignal()` | Signal trap: exit with proper signal code on INT/TERM |
+| `Die()` | Record `preflight-rhov: ERROR: [<phase>] <message>` in the xtrace output and fail (the script exits through `errexit`) |
+| `FindFile()` | Print the one path of a file name under `src/scripts/{guest,host,bsod-pipeline}` or `src/data`; fail on no match or on an ambiguous match |
+| `ValidName()` | Validate Kubernetes DNS label format (lowercase alphanumerics and hyphens) |
+| `RunTimed()` | Run a tool that has no timeout flag; TERM after N seconds, KILL 5 seconds later |
+| `Cleanup()` | EXIT trap: delete the probe Pod if it was created and remove the temporary directory |
+| `AwaitPhase()` | Poll a resource's `.status.phase` for up to 120 s; report Done, Failed or TimedOut |
+| `EnsurePVC()` | Create a PVC only when it is reported missing, wait for it to bind, then require Bound and Filesystem mode |
 
-#### Validation Sections
-
-1. **Input validation** (lines 107–147): DNS labels, run ID format, recovery image digest-pinning
-2. **Helper scripts present** (lines 149–151): Verify all pipeline helpers exist (guest-agent.py, reliability.py, etc.)
-3. **Evidence mount validation** (lines 153–198): Filesystem type, durability proof, run directory uniqueness
-4. **VM and VMI state** (lines 162–172): runStrategy=Manual, VMI phase=Running, PVC modes
-5. **Recovery image capability probe** (lines 169–172): Temporary pod validates bash + guestfish contract
-6. **QGA liveness** (lines 174–176): Ping guest via QEMU Guest Agent (5 retries)
-7. **Guest crash dump configuration** (lines 178–186): Upload configure-dumps.ps1, verify settings effective (not pending reboot)
-8. **Guest path verification** (lines 188–191): Verify C:\Windows, C:\Windows\Minidump exist; NotMyFault binary if required
-9. **Pre-crash dump inventory** (lines 193–195): Record baseline dumps for post-crash comparison
-10. **Generate recovery-metadata.json** (lines 197–210): Write all validated state for downstream scripts
+INT and TERM exit with status 130 and 143; the EXIT trap still runs.
 
 #### Output
 
-- `recovery-metadata.json`: JSON file with VM/cluster identifiers, storage config, recovery image digest, pre-crash dump inventory
+- `--metadata` file (schema 2) with the VM, launcher Pod, disk/PVC mapping, storage, recovery image, pre-crash inventory
+  and evidence filesystem fields.
 
 ---
 
@@ -617,25 +643,24 @@ guest-agent.py <cmd>
 
 | Function | Purpose |
 |----------|---------|
-| `emit()` | Print JSON to stdout and exit with code |
-| `crash_decision()` | Decide "capture" vs "observe" vs "fail" from QGA misses + domstate + pvpanic |
-| `parse_domstats()` | Extract disk write bytes for target device from virsh domstats output |
-| `domstats()` | Parse domstats from stdin; emit write bytes |
-| `initial_progress_state()` | Create empty progress state machine for a disk device |
-| `advance_progress()` | State machine: track write progress, detect quiescence, complete on idle |
-| `progress_step()` | Load state, parse domstats from stdin, advance, save state, emit result |
-| `progress_sequence()` | Validate progress across multiple domstats samples |
-| `_validate_png()` | Verify PNG signature, chunk CRCs, IHDR, IEND structure |
-| `_validate_ppm()` | Verify PPM (P3/P6) format header and dimensions |
-| `_validate_elf()` | Validate ELF header, program header table extents, trailing zeros |
-| `_validate_dump()` | Validate PAGEDU64 (Windows kernel dump) or MDMP (minidump) format |
-| `_validate_evtx()` | Check EVTX magic header (ElfFile\x00) |
-| `artifact_type()` | Classify and validate file format (screenshot/memory/dump/evtx/json) |
-| `sha256_file()` | Compute SHA256 hash of a file |
-| `validate_artifact()` | Validate single artifact file; emit format + hash |
-| `classify()` | Classify file by name (screenshot, memory, evtx, json, log, checksums) |
-| `write_summary()` | Load/validate manifest, scan artifacts, check required types, emit evidence-summary.json |
-| `map_disk()` | Map libvirt disk target to VMI PVC by parsing domain XML + VMI spec |
+| `Emit()` | Print JSON to stdout and exit with code |
+| `CrashDecision()` | Decide "capture" vs "observe" vs "fail" from QGA misses + domstate + pvpanic |
+| `ParseDomstats()` | Extract disk write bytes for target device from virsh domstats output |
+| `Domstats()` | Parse domstats from stdin; emit write bytes |
+| `InitialProgressState()` | Create empty progress state machine for a disk device |
+| `AdvanceProgress()` | State machine: track write progress, detect quiescence, complete on idle |
+| `ProgressStep()` | Load state, parse domstats from stdin, advance, save state, emit result |
+| `ValidatePng()` | Verify PNG signature, chunk CRCs, IHDR, IEND structure |
+| `ElfCoreLayout()`, `ValidateElf()` | Validate an ELF `ET_CORE` header and program header table extents (KubeVirt writes `e_ehsize` 0) |
+| `ValidateMemoryTargz()` | Validate the KubeVirt `vm-memory.elf.tar.gz` (one ELF member); any unexpected error is reported as corrupt |
+| `ValidateDump()` | Validate a PAGEDU64 (Windows kernel dump) header |
+| `ValidateEvtx()` | Check EVTX magic header (ElfFile\x00) |
+| `ArtifactType()` | Classify and validate file format (screenshot/memory/dump/evtx/json) |
+| `Sha256File()` | Compute SHA256 hash of a file |
+| `ValidateArtifact()` | Validate single artifact file; emit format + hash |
+| `Classify()` | Classify file by name (screenshot, memory, evtx, json, log, checksums) |
+| `WriteSummary()` | Load/validate manifest, scan artifacts, check required types, emit evidence-summary.json |
+| `MapDisk()` | Map libvirt disk target to VMI PVC by parsing domain XML + VMI spec |
 
 #### Artifact Validation Modes
 
@@ -643,7 +668,10 @@ guest-agent.py <cmd>
 |------|------------------------|
 | `natural-rhov` | screenshot, memory, evtx, log, json, checksums |
 | `intentional-rhov` | screenshot, memory, log, json |
-| `rhov-snapshot-recovery` | memory, evtx, log, json, checksums |
+| `rhov-snapshot-recovery` | memory, evtx, json, checksums |
+
+`natural-rhov` and `rhov-snapshot-recovery` also require valid `parse-dump-header.json` and `events.json` results;
+`intentional-rhov` requires no result file. Screenshots must be PNG; dumps are checked as PAGEDU64 only.
 
 #### Commands
 

@@ -2,6 +2,32 @@
 
 Detect, capture, and analyze Blue Screen of Death (BSOD) events on Windows VMs running under KubeVirt / OpenShift Virtualization (RHOV).
 
+## Integration Status (Draft Pull Request #66)
+
+[Draft pull request #66](https://github.com/redhat-chai-bot/RedHatQE_OpenShift-LP-QE--Tools/pull/66) combines these
+component pull requests into one change against `feat/add-bsod-detector`:
+
+| Pull request | Included |
+|---|---|
+| #65 | `src/scripts/host/bridge--host-guest.py`, the guest-agent bridge `bsod-watcher.sh` uses. `guest-agent.py` is kept for preflight, `watch-crash.sh` and the runner's `intentional`-mode guest commands. |
+| #63 | `src/scripts/host/bsod-watcher.sh`, the passive crash watcher. |
+| #64 | `src/scripts/bsod-pipeline/bsod-runner.sh`, the pipeline entry point; the former crash-injector directory is removed. |
+| #57 | `src/data/crash-control.json`: `DedicatedDumpFile` must be absent; the page file is a `C:` entry of at least RAM + 257 MB. |
+| #8 | `src/scripts/guest/validate-crash-settings.ps1`, a read-only crash-settings check that replaces `configure-dumps.ps1`. |
+| #39 | `src/scripts/host/preflight-rhov.sh`: runs that check, accepts a plain evidence directory with a free-space floor, checks the `pods/portforward` permission and keeps the digest-pinned recovery image. It installs nothing on the guest: an unresponsive QEMU guest agent now stops the run instead of being installed. |
+| #38 | `src/scripts/host/reliability.py`: simplified artifact validators (PNG screenshots, PAGEDU64 dumps of at least 0x2000 bytes, KubeVirt ELF memory archives). The commands the scripts use are unchanged; the unused `progress-sequence` is removed, and `intentional-rhov` summaries no longer require `parse-dump-header.json`. |
+| #36 | `src/scripts/host/collect-host-signals.sh`: simplified host-signal parser with the same options. |
+
+**Narrowed scope:** only the read-only validation and preflight parts of #8 and #39 are included. Their option to
+download and stage the crash utility on the guest is left out: preflight with `--require-trigger` still only checks
+that an operator-provisioned binary is already present, and nothing in this tool downloads, installs or stages it.
+Trigger behaviour, its prerequisites and its confirmation gates are unchanged.
+
+**Offline tests** (mocks and inert fixtures only; no cluster, VM or guest is contacted), from the repository root:
+`bash apps/bsod-detector/test/run-tests.sh` runs the Python unit tests and then every Bats suite, including
+`test-bsod-runner.bats` and `test-bsod-watcher.bats`. A single suite can be run directly, for example
+`bats apps/bsod-detector/test/test-rhov-reliability.bats`. The suites need bats-core, jq, python3 and a `grep` that supports `-P`.
+
 ---
 
 ## What the Pipeline Does
@@ -27,7 +53,7 @@ Detect, capture, and analyze Blue Screen of Death (BSOD) events on Windows VMs r
    └─────┬──────┘     └────────┬────────┘     └──────────┬─────────┘
          │                     │                          │
    QGA ping             virtctl memory-dump          guestfs-ntfs pod
-   configure-dumps      VNC screenshot               guestfish NTFS mount
+   validate settings    VNC screenshot               guestfish NTFS mount
    recovery-metadata    domain.xml / host-signals    tar stream → evidence dir
 ```
 
@@ -35,7 +61,7 @@ Detect, capture, and analyze Blue Screen of Death (BSOD) events on Windows VMs r
 
 ## Evidence Directory Contents
 
-By default, each pipeline run writes under `/mnt/persistent-bsod-evidence/`; `BSOD_DET__EVIDENCE__DIR` can select another validated persistent evidence mount. `src/scripts/bsod-pipeline/bsod-runner.sh` runs `bsod-watcher.sh`, which writes the same watcher files as the standalone `watch-crash.sh` named below:
+By default, each pipeline run writes under `/mnt/persistent-bsod-evidence/`; `BSOD_DET__EVIDENCE__DIR` can select another existing evidence directory, which preflight checks for a persistent filesystem and free space. `src/scripts/bsod-pipeline/bsod-runner.sh` runs `bsod-watcher.sh`, which writes the same watcher files as the standalone `watch-crash.sh` named below:
 
 | File | Typical Size | Phase | Produced by | Description |
 |---|---|---|---|---|
@@ -747,7 +773,7 @@ bsod-pipeline/bsod-runner.sh --mode intentional <crashType> | --mode watch
   │               ├── Auto-create memory-dump PVC if missing
   │               ├── Auto-create evidence PVC if missing
   │               ├── QGA ping (5 retries)
-  │               ├── Crash dump registry validation (rebootRequired=false)
+  │               ├── Read-only crash-settings check (validate-crash-settings.ps1)
   │               └── Write recovery-metadata.json
   ├── Best-effort pvpanic hot-add + on_crash=preserve; pre-bsod-domain.xml + vmi-spec.json
   ├── intentional: remove stale MEMORY.DMP and Minidump files and prove they are gone (guest-agent.py)
@@ -819,19 +845,22 @@ vol -f memory-windows.dmp windows.driverscan.DriverScan
 
 ## Golden Image Setup
 
-Run these scripts inside the VM **before sealing the image**. One reboot required.
+Run `configure--OS.ps1` inside the VM, in an elevated PowerShell session, **before sealing the image**. It sets the
+crash-dump registry values and a fixed page file of RAM + 257 MB and removes `DedicatedDumpFile`; when it reports
+`needReboot`, restart Windows and run it again without `-task` to verify.
 
 ```powershell
-# Step 1: Pre-reboot setup (run as Administrator — auto-reboots at end)
-# Installs: QGA, viostor, vioscsi, pvpanic drivers from virtio-win ISO
-# Configures: recovery disable, crash dump registry,
-#             DedicatedDump.sys (RAM + 1MB), pagefile.sys (4GB)
-.\src\scripts\guest\golden-image-pre-reboot.ps1
+# Crash-dump registry values and page file only (also the verification run after a restart)
+.\src\scripts\guest\configure--OS.ps1
 
-# Step 2: Post-reboot verification (run as Administrator)
-# Verifies 9 checks — all must pass before sealing
-.\src\scripts\guest\golden-image-post-reboot.ps1
+# Also install the VirtIO storage drivers (0x01) and the QEMU Guest Agent (0x02)
+.\src\scripts\guest\configure--OS.ps1 -task 0x03
 ```
+
+Preflight never changes these settings: it runs the read-only `validate-crash-settings.ps1` and stops when they do not
+match `src/data/crash-control.json`. See [`src/scripts/guest/README.md`](src/scripts/guest/README.md).
+
+```text
 apps/bsod-detector/
 ├── README.md (this file)
 ├── src/
@@ -852,7 +881,8 @@ apps/bsod-detector/
 │   │   │   └── collect-host-signals.sh        # KVM/Hyper-V signal parser
 │   │   └── guest/
 │   │       ├── README.md
-│   │       ├── configure-dumps.ps1            # Windows crash dump config
+│   │       ├── configure--OS.ps1              # Golden-image crash settings and page file (run by hand)
+│   │       └── validate-crash-settings.ps1    # Read-only check run by preflight-rhov.sh
 │   └── data/
 │       ├── crash-control.json                 # CrashControl registry values
 │       ├── bugcheck-codes.json                # Windows bugcheck code database
@@ -875,6 +905,7 @@ apps/bsod-detector/
 | `BSOD_DET__CONFIRM_TARGET` | `intentional` mode | — | Must equal `BSOD_DET__VM__NAME` — authorization guard against wrong-VM crashes |
 | `BSOD_DET__ARMED__TIMEOUT` | Watch mode without a terminal | `3600` | Watcher deadline in seconds; `bsod-runner.sh` passes it to the watcher as `BSOD_DET__TIMEOUT__ARMED` |
 | `BSOD_DET__EVIDENCE__DIR` | No | `/mnt/persistent-bsod-evidence` | Evidence storage root |
+| `BSOD_DET__EVIDENCE__MIN_FREE_GIB` | No | `20` | Free space preflight requires on the filesystem that contains the evidence directory (0 disables) |
 | `BSOD_DET__SNAPSHOT__CLASS` | No | — | Storage snapshot class |
 | `BSOD_DET__MEMORY__DUMP_PVC` | No | — | Memory dump PVC name |
 | `BSOD_DET__COMMAND__TIMEOUT` | No | `30` | Command timeout (seconds) |

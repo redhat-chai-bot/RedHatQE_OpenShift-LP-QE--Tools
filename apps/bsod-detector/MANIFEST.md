@@ -35,13 +35,12 @@ A catalog of what ships in this tool and why each file is kept.
 
 ---
 
-## src/scripts/guest/ — guest-side configuration (one-time setup)
+## src/scripts/guest/ — guest-side configuration and read-only validation
 
 | File | Description |
 |---|---|
-| `configure-dumps.ps1` | Configure CrashControl registry settings (`AutoReboot=0`, dump type). |
-| `golden-image-pre-reboot.ps1` | Prepare the golden image before sealing: VirtIO drivers, guest agent, pvpanic, recovery disabled, crash-dump registry, pre-allocated `DedicatedDump.sys` and `pagefile.sys` (reboots at the end). |
-| `golden-image-post-reboot.ps1` | Verify after that reboot that the golden-image crash settings are active; all checks must pass before sealing. |
+| `configure--OS.ps1` | Prepare the golden image by hand: crash-dump registry values, a fixed page file of RAM + 257 MB, `DedicatedDumpFile` removed and, optionally, VirtIO storage drivers and the QEMU Guest Agent. |
+| `validate-crash-settings.ps1` | Read-only check, run by `preflight-rhov.sh`, that the live crash settings and page file match `crash-control.json`; changes nothing. |
 
 ---
 
@@ -50,7 +49,7 @@ A catalog of what ships in this tool and why each file is kept.
 | File | Consumed by |
 |---|---|
 | `bugcheck-codes.json` | parse-dump-header.sh |
-| `crash-control.json` | configure-dumps.ps1, preflight-rhov.sh |
+| `crash-control.json` | validate-crash-settings.ps1 (uploaded and run by preflight-rhov.sh) |
 | `event-sources.json` | Reference data only (no active script consumer) |
 | `host-signals.json` | collect-host-signals.sh (host-only) |
 

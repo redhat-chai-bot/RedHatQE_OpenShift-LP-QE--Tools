@@ -19,33 +19,45 @@ MakePythonAndFindmntMocks() {
 if [[ "${1:-}" == -c && "${2:-}" == 'import Evtx.Evtx' ]]; then exit 0; fi
 exec "$REAL_PYTHON" "$@"
 EOF
+  # Reports the filesystem that contains the evidence directory, as `findmnt -J -b -T` does.
   cat > "$BATS_TMPDIR/mockbin/findmnt" <<'EOF'
 #!/usr/bin/env bash
+[[ -z "${FINDMNT_LOG:-}" ]] || printf '%s\n' "$*" >> "$FINDMNT_LOG"
 target="${MOUNT_TARGET:-$EVIDENCE_ROOT}"
-jq -n --arg target "$target" --arg source "${MOUNT_SOURCE:-server:/evidence}" \
-  '{filesystems:[{target:$target,source:$source,fstype:"xfs","maj:min":"0:99"}]}'
+jq -n --arg target "$target" --arg source "${MOUNT_SOURCE:-server:/evidence}" --arg fstype "${MOUNT_FSTYPE:-xfs}" \
+  --argjson avail "${MOUNT_AVAIL:-214748364800}" \
+  '{filesystems:[{target:$target,source:$source,fstype:$fstype,"maj:min":"0:99",avail:$avail}]}'
 EOF
   chmod +x "$BATS_TMPDIR/mockbin/python3" "$BATS_TMPDIR/mockbin/findmnt"
 }
 
+# Default validator JSON accepted by the guest jq checks.
+PREFLIGHT_OK_JSON='{"script":"validate-crash-settings.ps1","action":"validated","ok":true,"matchesRecommended":true,"current":{"AutoReboot":0},"pageFile":{"adequate":true}}'
+
 MakePreflightMocks() {
   MakePythonAndFindmntMocks
+  mkdir -p "$BATS_TMPDIR/guest"
+  : > "$BATS_TMPDIR/guest/validate-crash-settings.ps1"
   cat > "$BATS_TMPDIR/mockbin/virtctl" <<'EOF'
 #!/usr/bin/env bash
+[[ -z "${VIRTCTL_LOG:-}" ]] || printf '%s\n' "$*" >> "$VIRTCTL_LOG"
 [[ "$*" == *'memory-dump get --help'* || "$*" == *'memory-dump download --help'* ]] && exit 0
 exit 90
 EOF
+  # Inert guest-agent stand-in: logs the target variables preflight exports with each call.
   cat > "$BATS_TMPDIR/mockbin/guest-agent" <<'EOF'
 #!/usr/bin/env bash
+printf '%s|%s|%s|%s|%s\n' "${BSOD_DET__NAMESPACE:-}" "${BSOD_DET__VM__NAME:-}" "${BSOD_DET__POD__NAME:-}" \
+  "${BSOD_DET__DOMAIN__NAME:-}" "$*" >> "$GA_LOG"
 case "$1" in
   ping) exit 0 ;;
   psfile)
     if [[ -n "${CFG_JSON:-}" ]]; then printf '%s\n' "$CFG_JSON"
-    else echo '{"ok":true,"matchesRecommended":true,"current":{"AutoReboot":0},"pageFile":{"adequate":true},"rebootRequired":false}'
+    else printf '%s\n' "$PREFLIGHT_OK_JSON"
     fi ;;
   exec)
-    if [[ "$*" == *Get-ChildItem* ]]; then echo '[]'
-    else echo '{"windows":true,"dumpParent":true,"minidumpParent":true,"notMyFault":true}'
+    if [[ "$*" == *MEMORY.DMP* ]]; then echo '[]'
+    else printf '{"windows":true,"dumpParent":true,"notMyFault":%s}\n' "${GUEST_NMF:-true}"
     fi ;;
   *) exit 91 ;;
 esac
@@ -54,7 +66,7 @@ EOF
 #!/usr/bin/env bash
 [[ "${1:-}" == --request-timeout=* ]] && shift
 printf '%s\n' "$*" >> "$OC_LOG"
-if [[ "${HANG_VM_GET:-0}" == 1 && "$1 $2" == 'get vm' ]]; then sleep 30; fi
+if [[ "${HANG_VM_GET:-0}" == 1 && "$1 $2" == 'get vm' ]]; then sleep 1; exit 1; fi
 case "$1 $2" in
   'get vm') cat "$FIXTURE_DIR/vm-manual.json" ;;
   'get vmi') cat "$FIXTURE_DIR/vmi-running.json" ;;
@@ -69,9 +81,12 @@ case "$1 $2" in
     fi ;;
   'get storageclass') cat "$FIXTURE_DIR/storageclass.json" ;;
   'get volumesnapshotclass') cat "$FIXTURE_DIR/volumesnapshotclass.json" ;;
-  'auth can-i') echo yes ;;
+  'auth can-i')
+    # CAN_I_DENY: answer "no" (exit 1, as oc does) to the access check whose arguments contain it.
+    if [[ -n "${CAN_I_DENY:-}" && "$*" == *"$CAN_I_DENY"* ]]; then echo no; exit 1; fi
+    echo yes ;;
   'exec -n') cat "$FIXTURE_DIR/domain-rootdisk.fixture" ;;
-  'apply -f') cat >/dev/null ;;
+  'apply -f') cat >> "$APPLY_LOG" ;;
   'delete pod') exit 0 ;;
   *)
     if [[ "$1" == api-resources ]]; then echo volumesnapshots.snapshot.storage.k8s.io
@@ -82,21 +97,59 @@ EOF
   chmod +x "$BATS_TMPDIR/mockbin/virtctl" "$BATS_TMPDIR/mockbin/guest-agent" "$BATS_TMPDIR/mockbin/oc"
 }
 
-RunPreflight() {
-  local runId=fixture-run-001
-  mkdir -p "$EVIDENCE_ROOT/$runId"
-  run env PATH="$BATS_TMPDIR/mockbin:$PATH" REAL_PYTHON="$REAL_PYTHON" EVIDENCE_ROOT="$EVIDENCE_ROOT" \
-    FIXTURE_DIR="$fixtures" OC_LOG="$OC_LOG" CFG_JSON="${CFG_JSON:-}" PROBE_PHASE="${PROBE_PHASE:-}" \
-    HANG_VM_GET="${HANG_VM_GET:-0}" MOUNT_TARGET="${MOUNT_TARGET:-}" MOUNT_SOURCE="${MOUNT_SOURCE:-}" \
-    BSOD_DET__GUEST_AGENT__BIN="$BATS_TMPDIR/mockbin/guest-agent" BSOD_DET__COMMAND__TIMEOUT="${BSOD_COMMAND_TIMEOUT:-2}" \
-    bash "$hostDir/preflight-rhov.sh" --ns fixture-ns --vm fixture-vm --out "$EVIDENCE_ROOT/$runId" \
-      --metadata "$EVIDENCE_ROOT/$runId/recovery-metadata.json" --run-id "$runId" \
-      --evidence-mount "$EVIDENCE_ROOT" --evidence-volume-kind pvc --evidence-storage-id fixture-evidence-pvc \
-      --snap-class fixture-snapshot-class --recovery-image registry.test/recovery@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-      --memory-dump-pvc fixture-memory --require-trigger "${preflightExtraArr[@]}"
+# Isolated app tree for name-based discovery: the real preflight-rhov.sh and reliability.py are linked
+# in, every other input is an inert placeholder, so cases do not depend on which files the checkout has.
+MakePreflightTree() {
+  local srcRoot="$BATS_TMPDIR/app/src" item
+  mkdir -p "$srcRoot/scripts/guest" "$srcRoot/scripts/host" "$srcRoot/data"
+  ln -s "$hostDir/preflight-rhov.sh" "$srcRoot/scripts/host/preflight-rhov.sh"
+  ln -s "$reliability" "$srcRoot/scripts/host/reliability.py"
+  : > "$srcRoot/scripts/host/guest-agent.py"
+  for item in extract--guest-os--crash-info.sh collect-host-signals.sh; do
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$srcRoot/scripts/host/$item"; chmod +x "$srcRoot/scripts/host/$item"
+  done
+  : > "$srcRoot/scripts/guest/validate-crash-settings.ps1"
+  echo '{}' > "$srcRoot/data/crash-control.json"
+  preflightBin="$srcRoot/scripts/host/preflight-rhov.sh"
 }
 
-@test 'preflight proves mount identity, image tools, pagefile, and exact disk-to-PVC mapping' {
+# Default recovery image: tag plus digest, the shape bsod-runner.sh passes.
+FIXTURE_IMAGE='registry.test/recovery:latest@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+
+# Optional inputs: preflightBin (default: in-tree script), validatorOverride (unset: the inert fixture;
+# empty: discover by name), configureDumpsOverride, preflightOut (default: a pre-created
+# $EVIDENCE_ROOT/<run ID>, as bsod-runner.sh and the watchers create it), minFreeGiB,
+# recoveryImage (default: FIXTURE_IMAGE; empty: no --recovery-image flag), recoveryImageEnv
+# (BSOD_DET__RECOVERY__IMAGE), preflightRunId (default: fixture-run-001), requireTrigger (default 1:
+# pass --require-trigger) and GUEST_NMF (default true: the guest reports a provisioned NotMyFault).
+RunPreflight() {
+  local runId="${preflightRunId:-fixture-run-001}"
+  local -a triggerArr=(--require-trigger)
+  [[ "${requireTrigger:-1}" == 1 ]] || triggerArr=()
+  local -a imageArgArr=(--recovery-image "${recoveryImage-$FIXTURE_IMAGE}")
+  [[ -n "${recoveryImage-$FIXTURE_IMAGE}" ]] || imageArgArr=()
+  local out="${preflightOut:-$EVIDENCE_ROOT/$runId}"
+  [[ -n "${preflightOut:-}" ]] || mkdir -p "$out"
+  run env PATH="$BATS_TMPDIR/mockbin:$PATH" REAL_PYTHON="$REAL_PYTHON" EVIDENCE_ROOT="$EVIDENCE_ROOT" \
+    FIXTURE_DIR="$fixtures" OC_LOG="$OC_LOG" CFG_JSON="${CFG_JSON:-}" PREFLIGHT_OK_JSON="$PREFLIGHT_OK_JSON" \
+    PROBE_PHASE="${PROBE_PHASE:-}" HANG_VM_GET="${HANG_VM_GET:-0}" \
+    MOUNT_TARGET="${MOUNT_TARGET:-}" MOUNT_SOURCE="${MOUNT_SOURCE:-}" MOUNT_FSTYPE="${MOUNT_FSTYPE:-}" \
+    MOUNT_AVAIL="${MOUNT_AVAIL:-}" FINDMNT_LOG="$BATS_TMPDIR/findmnt.log" VIRTCTL_LOG="$BATS_TMPDIR/virtctl.log" \
+    GA_LOG="$BATS_TMPDIR/guest-agent.log" APPLY_LOG="$BATS_TMPDIR/apply.log" CAN_I_DENY="${CAN_I_DENY:-}" \
+    GUEST_NMF="${GUEST_NMF:-true}" \
+    BSOD_DET__GUEST_AGENT__BIN="$BATS_TMPDIR/mockbin/guest-agent" \
+    BSOD_DET__VALIDATE__CRASH_SETTINGS="${validatorOverride-$BATS_TMPDIR/guest/validate-crash-settings.ps1}" \
+    BSOD_DET__CONFIGURE__DUMPS="${configureDumpsOverride:-}" BSOD_DET__EVIDENCE__MIN_FREE_GIB="${minFreeGiB:-}" \
+    BSOD_DET__RECOVERY__IMAGE="${recoveryImageEnv:-}" \
+    BSOD_DET__COMMAND__TIMEOUT="${BSOD_COMMAND_TIMEOUT:-2}" \
+    bash "${preflightBin:-$hostDir/preflight-rhov.sh}" --ns fixture-ns --vm fixture-vm --out "$out" \
+      --metadata "$out/recovery-metadata.json" --run-id "$runId" \
+      --evidence-mount "$EVIDENCE_ROOT" --evidence-volume-kind pvc --evidence-storage-id fixture-evidence-pvc \
+      --snap-class fixture-snapshot-class \
+      "${imageArgArr[@]}" --memory-dump-pvc fixture-memory "${triggerArr[@]}" "${preflightExtraArr[@]}"
+}
+
+@test 'preflight proves mount identity, recovery probe, validator, and disk-to-PVC mapping' {
   export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
   mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
   RunPreflight
@@ -107,19 +160,66 @@ RunPreflight() {
   [ "$(jq -r .diskTarget "$metadata")" = vda ]
   [ "$(jq -r .memoryDumpPvc "$metadata")" = fixture-memory ]
   [ "$(jq -r .evidenceMount.id "$metadata")" = fixture-evidence-pvc ]
-  grep -q '^apply -f -' "$OC_LOG"
+  [ "$(jq -r .runId "$metadata")" = fixture-run-001 ]
+  [ "$(jq -r .outputDir "$metadata")" = "$(realpath "$EVIDENCE_ROOT/fixture-run-001")" ]
+  [ "$(jq -r .namespace "$metadata")" = fixture-ns ]
+  [ "$(jq -r .vm "$metadata")" = fixture-vm ]
+  [ "$(jq -r .launcherPod "$metadata")" = virt-launcher-fixture-vm-current ]
+  [ "$(jq -r .domain "$metadata")" = fixture-ns_fixture-vm ]
+  [ "$(jq -r .recoveryImage "$metadata")" = "$FIXTURE_IMAGE" ]
+  [ "$(jq -r .recoveryImageContract "$metadata")" = 'bash+guestfish-v1' ]
+  [ "$(jq -r 'has("artifacts")' "$metadata")" = false ]
+  # The probe Pod satisfies the restricted Pod Security profile.
+  jq -se 'map(select(.kind == "Pod")) | length == 1 and (.[0].spec.automountServiceAccountToken == false) and
+    (.[0].spec.containers[0].securityContext | .runAsNonRoot == true and .seccompProfile.type == "RuntimeDefault" and
+     .allowPrivilegeEscalation == false and .readOnlyRootFilesystem == true and .capabilities.drop == ["ALL"])' "$BATS_TMPDIR/apply.log"
+  # guest-agent.py receives the namespace, VM, launcher Pod and domain it reads (same names watch-crash.sh exports).
+  grep -qx 'fixture-ns|fixture-vm|virt-launcher-fixture-vm-current|fixture-ns_fixture-vm|ping' "$BATS_TMPDIR/guest-agent.log"
+  grep -q "|psfile $BATS_TMPDIR/guest/validate-crash-settings.ps1 .* -dataFile C:.Windows.Temp.crash-control.json\$" "$BATS_TMPDIR/guest-agent.log"
 }
 
-@test 'preflight rejects unmounted output, unknown pagefile, wrong disk, and bad recovery image' {
+@test 'preflight --require-trigger only checks that NotMyFault is already provisioned and never stages it' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  GUEST_NMF=false RunPreflight
+  [ "$status" -ne 0 ]; [[ "$output" == *'reviewed NotMyFault binary is missing'* ]]
+  [ ! -e "$EVIDENCE_ROOT/fixture-run-001/recovery-metadata.json" ]
+  # A watch run (no --require-trigger) does not check for NotMyFault.
+  rm -rf "$EVIDENCE_ROOT/fixture-run-001"
+  GUEST_NMF=false requireTrigger=0 RunPreflight
+  [ "$status" -eq 0 ]
+  # Both runs probe exactly the operator-provisioned path, with Test-Path only.
+  typeset probe="notMyFault=(Test-Path 'C:\\Temp\\nmf\\notmyfaultc64.exe')"
+  [ "$(grep -cF -- "$probe" "$BATS_TMPDIR/guest-agent.log")" -eq 2 ]
+  # Neither run asks the read-only validator to stage, download or install anything.
+  [ "$(grep -c '|psfile ' "$BATS_TMPDIR/guest-agent.log")" -eq 2 ]
+  [ "$(grep -ciE 'stage|download|install' "$BATS_TMPDIR/guest-agent.log" || true)" -eq 0 ]
+}
+
+@test 'guest validator is read-only: no download, staging, registry write or reboot code' {
+  typeset validator="$REPO_ROOT/src/scripts/guest/validate-crash-settings.ps1"
+  [ -r "$validator" ]
+  [ ! -e "$REPO_ROOT/src/scripts/guest/configure-dumps.ps1" ]
+  # PowerShell names are case-insensitive, so the guard is too.
+  typeset pattern='stageNotMyFault|sysinternals|HttpWebRequest|WebClient|Invoke-WebRequest|Invoke-RestMethod|'
+  pattern+='Start-BitsTransfer|Expand-Archive|Set-Item|New-Item|Remove-Item|Copy-Item|Move-Item|Rename-Item|'
+  pattern+='Set-Content|Add-Content|Out-File|Set-CimInstance|Invoke-CimMethod|Set-WmiInstance|Invoke-WmiMethod|'
+  pattern+='fsutil|reg add|\.SetValue\(|Restart-Computer|Stop-Computer|shutdown|Start-Process|Invoke-Expression|msiexec'
+  [ "$(grep -ciE "$pattern" "$validator" || true)" -eq 0 ]
+  [ "$(grep -c -- '-stageNotMyFault' "$hostDir/preflight-rhov.sh" || true)" -eq 0 ]
+}
+
+@test 'preflight rejects ephemeral evidence storage, bad validator JSON, wrong disk, and failed probe' {
   export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
   mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
   rm "$EVIDENCE_ROOT/.bsod-storage-identity"
-  MOUNT_TARGET=/; RunPreflight
-  [ "$status" -ne 0 ]; [[ "$output" == *'exact target of a distinct non-root mount'* ]]
-  rm -rf "$EVIDENCE_ROOT/fixture-run-001"; unset MOUNT_TARGET
+  MOUNT_FSTYPE=tmpfs; RunPreflight
+  [ "$status" -ne 0 ]; [[ "$output" == *'ephemeral evidence filesystem is forbidden: tmpfs'* ]]
+  rm -rf "$EVIDENCE_ROOT/fixture-run-001"; unset MOUNT_FSTYPE
   echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"
-  CFG_JSON='{"ok":true,"matchesRecommended":true,"current":{"AutoReboot":0},"pageFile":{"adequate":null},"rebootRequired":false}'; RunPreflight
-  [ "$status" -ne 0 ]; [[ "$output" == *'CrashControl/pagefile prerequisites failed validation'* ]]
+  CFG_JSON='{"script":"validate-crash-settings.ps1","action":"validated","ok":true,"matchesRecommended":true,"current":{"AutoReboot":0},"pageFile":{"adequate":null}}'
+  RunPreflight
+  [ "$status" -ne 0 ]; [[ "$output" == *'guest crash settings do not match the golden image'* ]]
   rm -rf "$EVIDENCE_ROOT/fixture-run-001"; unset CFG_JSON
   preflightExtraArr=(--disk-target vdb); RunPreflight
   [ "$status" -ne 0 ]; [[ "$output" == *'does not map uniquely'* ]]
@@ -127,8 +227,160 @@ RunPreflight() {
   [ "$status" -ne 0 ]; [[ "$output" == *'capability probe failed'* ]]
 }
 
-@test 'preflight remote-command timeout is actionable and bounded' {
-  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log" HANG_VM_GET=1 BSOD_COMMAND_TIMEOUT=1
+@test 'preflight accepts a plain evidence directory on a larger filesystem' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; MakePreflightMocks; preflightExtraArr=()
+  # No identity marker: the evidence directory is checked through the filesystem that contains it.
+  MOUNT_TARGET=/; RunPreflight
+  [ "$status" -eq 0 ]
+  grep -qx -- "-J -b -T $(realpath "$EVIDENCE_ROOT") -o TARGET,SOURCE,FSTYPE,MAJ:MIN,AVAIL" "$BATS_TMPDIR/findmnt.log"
+  metadata="$EVIDENCE_ROOT/fixture-run-001/recovery-metadata.json"
+  jq -e '.evidenceMount == {target:"/",source:"server:/evidence",fsType:"xfs",device:"0:99",kind:"pvc",id:"fixture-evidence-pvc"}' "$metadata"
+}
+
+@test 'preflight enforces the evidence free-space floor and validates its override first' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; MakePreflightMocks; preflightExtraArr=()
+  MOUNT_AVAIL=$((19 * 1024 * 1024 * 1024)); RunPreflight
+  [ "$status" -ne 0 ]; [[ "$output" == *'insufficient free space at evidence root'* ]]
+  [[ "$output" == *"need >= $((20 * 1024 * 1024 * 1024)) bytes"* ]]
+  [ ! -e "$OC_LOG" ]
+  rm -rf "$EVIDENCE_ROOT/fixture-run-001"; minFreeGiB=19; RunPreflight
+  [ "$status" -eq 0 ]
+  rm -rf "$EVIDENCE_ROOT/fixture-run-001"; MOUNT_AVAIL=0; minFreeGiB=0; RunPreflight
+  [ "$status" -eq 0 ]
+  rm -rf "$EVIDENCE_ROOT/fixture-run-001" "$OC_LOG"; MOUNT_AVAIL=null; RunPreflight
+  [ "$status" -ne 0 ]; [[ "$output" == *'findmnt did not report free space'* ]]
+  unset MOUNT_AVAIL
+  for minFreeGiB in '1 + 1' 020 1000000; do
+    rm -rf "$EVIDENCE_ROOT/fixture-run-001" "$OC_LOG" "$BATS_TMPDIR/findmnt.log"; RunPreflight
+    [ "$status" -ne 0 ]; [[ "$output" == *'[config] BSOD_DET__EVIDENCE__MIN_FREE_GIB'*'must be a whole number of GiB (0-999999)'* ]]
+    [ ! -e "$OC_LOG" ]; [ ! -e "$BATS_TMPDIR/findmnt.log" ]
+  done
+}
+
+@test 'preflight requires a digest-pinned recovery image before any external call' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  # Not created in advance, so a rejection must leave the evidence root untouched.
+  preflightOut="$EVIDENCE_ROOT/fixture-run-001"
+  local digest=''
+  digest="sha256:$(printf 'b%.0s' {1..64})"
+  # An empty value omits the flag, with BSOD_DET__RECOVERY__IMAGE unset too.
+  for recoveryImage in 'registry.test/recovery:latest' 'registry.test/recovery' "registry.test/recovery@${digest:0:70}" \
+    "registry.test/recovery@${digest}0" "registry.test/recovery@sha512:${digest#sha256:}${digest#sha256:}" ''; do
+    RunPreflight
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"[config] --recovery-image or BSOD_DET__RECOVERY__IMAGE must be digest-pinned as IMAGE[:TAG]@sha256:<64 hex digits>, got: ${recoveryImage:-<empty>}"* ]]
+    [ ! -e "$OC_LOG" ]; [ ! -e "$BATS_TMPDIR/virtctl.log" ]; [ ! -e "$BATS_TMPDIR/findmnt.log" ]
+    [ ! -e "$BATS_TMPDIR/guest-agent.log" ]; [ ! -e "$preflightOut" ]
+  done
+  # The default image bsod-runner.sh passes (tag plus digest) with a run ID in its format reaches the probe
+  # Pod and the metadata unchanged, next to the fields the runner and watch-crash.sh read.
+  recoveryImage='quay.io/konveyor/oadp-vmfr-access:latest@sha256:e26c74ce8957768bd0bca7fdec01e28874c834cfdbea6fb9e8a5136ec7548cf0'
+  preflightRunId=20261208T101500Z-intentional-4242-17; preflightOut="$EVIDENCE_ROOT/$preflightRunId"; mkdir "$preflightOut"
+  RunPreflight
+  [ "$status" -eq 0 ]
+  jq -e --arg image "$recoveryImage" --arg run "$preflightRunId" --arg out "$(realpath "$preflightOut")" \
+    '.recoveryImage == $image and .runId == $run and .outputDir == $out and
+     .launcherPod == "virt-launcher-fixture-vm-current" and .domain == "fixture-ns_fixture-vm"' "$preflightOut/recovery-metadata.json"
+  jq -se --arg image "$recoveryImage" 'map(select(.kind == "Pod")) | length == 1 and .[0].spec.containers[0].image == $image' \
+    "$BATS_TMPDIR/apply.log"
+  # Without the flag, a pinned BSOD_DET__RECOVERY__IMAGE is used.
+  rm -rf "$preflightOut"; mkdir "$preflightOut"; : > "$BATS_TMPDIR/apply.log"
+  recoveryImageEnv="registry.test/recovery@${digest}"; recoveryImage=''; RunPreflight
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .recoveryImage "$preflightOut/recovery-metadata.json")" = "$recoveryImageEnv" ]
+}
+
+@test 'preflight validates run output placement before creating it' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  preflightOut="$BATS_TMPDIR/elsewhere/fixture-run-001"; RunPreflight
+  [ "$status" -ne 0 ]; [[ "$output" == *'run output must be one unique direct child'* ]]
+  [ ! -e "$BATS_TMPDIR/elsewhere" ]
+  preflightOut="$EVIDENCE_ROOT/other-run-001"; RunPreflight
+  [ "$status" -ne 0 ]; [[ "$output" == *'run output basename must equal the run ID'* ]]
+  [ ! -e "$EVIDENCE_ROOT/other-run-001" ]; [ ! -e "$OC_LOG" ]
+  # A valid run directory that does not exist yet is created private.
+  preflightOut="$EVIDENCE_ROOT/fixture-run-001"; RunPreflight
+  [ "$status" -eq 0 ]; [ "$(stat -c %a "$EVIDENCE_ROOT/fixture-run-001")" = 700 ]
+}
+
+@test 'preflight rejects missing guest validation inputs' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  rm -f "$BATS_TMPDIR/guest/validate-crash-settings.ps1"
+  RunPreflight
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'guest validation inputs are missing'* ]]
+}
+
+@test 'preflight finds its inputs by name and never falls back to configure-dumps.ps1' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; MakePreflightTree
+  preflightExtraArr=(); validatorOverride=''
+  local srcRoot="$BATS_TMPDIR/app/src"
+  # Inputs are found in any searched directory, not only their usual ones.
+  mkdir "$srcRoot/scripts/bsod-pipeline"
+  mv "$srcRoot/scripts/guest/validate-crash-settings.ps1" "$srcRoot/scripts/bsod-pipeline/"
+  mv "$srcRoot/data/crash-control.json" "$srcRoot/scripts/guest/"
+  RunPreflight
+  [ "$status" -eq 0 ]
+  grep -q '|psfile [^ ]*/src/scripts/bsod-pipeline/validate-crash-settings.ps1 --companion [^ ]*/src/scripts/guest/crash-control.json ' "$BATS_TMPDIR/guest-agent.log"
+  # Without the companion validator (PR #8) preflight stops before the cluster or the guest is contacted.
+  rm -rf "$EVIDENCE_ROOT/fixture-run-001" "$OC_LOG" "$BATS_TMPDIR/guest-agent.log"
+  mv "$srcRoot/scripts/bsod-pipeline/validate-crash-settings.ps1" "$srcRoot/scripts/guest/configure-dumps.ps1"
+  RunPreflight
+  [ "$status" -ne 0 ]; [[ "$output" == *'required file not found under guest/host/bsod-pipeline/data: validate-crash-settings.ps1'* ]]
+  [ ! -e "$OC_LOG" ]; [ ! -e "$BATS_TMPDIR/guest-agent.log" ]
+  configureDumpsOverride="$srcRoot/scripts/guest/configure-dumps.ps1"; RunPreflight
+  [ "$status" -ne 0 ]; [[ "$output" == *'the guest validator must be validate-crash-settings.ps1'* ]]
+  [ ! -e "$OC_LOG" ]; [ ! -e "$BATS_TMPDIR/guest-agent.log" ]
+  run bash "$preflightBin" --help
+  [ "$status" -eq 0 ]; [[ "$output" == *'usage: preflight-rhov.sh '* ]]
+  unset configureDumpsOverride; : > "$srcRoot/scripts/guest/validate-crash-settings.ps1"
+  : > "$srcRoot/scripts/host/validate-crash-settings.ps1"; RunPreflight
+  [ "$status" -ne 0 ]; [[ "$output" == *'ambiguous file name present in more than one directory: validate-crash-settings.ps1'* ]]
+}
+
+@test 'preflight requires the helpers it and the watcher run' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; MakePreflightTree
+  preflightExtraArr=()
+  local hostTree="$BATS_TMPDIR/app/src/scripts/host"
+  chmod -x "$hostTree/extract--guest-os--crash-info.sh"; RunPreflight
+  [ "$status" -ne 0 ]; [[ "$output" == *"watcher helper is missing or not executable: $hostTree/extract--guest-os--crash-info.sh"* ]]
+  chmod +x "$hostTree/extract--guest-os--crash-info.sh"; rm "$hostTree/collect-host-signals.sh"; RunPreflight
+  [ "$status" -ne 0 ]; [[ "$output" == *"watcher helper is missing or not executable: $hostTree/collect-host-signals.sh"* ]]
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$hostTree/collect-host-signals.sh"; chmod +x "$hostTree/collect-host-signals.sh"
+  mv "$hostTree/reliability.py" "$BATS_TMPDIR/app/src/scripts/guest/"; RunPreflight
+  [ "$status" -ne 0 ]; [[ "$output" == *"watcher helper is missing or not readable: $hostTree/reliability.py"* ]]
+  [ ! -e "$OC_LOG" ]
+}
+
+@test 'preflight checks the pods/portforward subresource that vmexport download --port-forward needs' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  local check='auth can-i create pods --subresource=portforward -n fixture-ns'
+  # Allowed: the subresource form is checked in the VM namespace, before the probe Pod and the guest.
+  RunPreflight
+  [ "$status" -eq 0 ]
+  [ "$(grep -cxF "$check" "$OC_LOG")" -eq 1 ]
+  if grep -F 'pods/portforward' "$OC_LOG"; then false; fi
+  [ "$(grep -nxF "$check" "$OC_LOG" | cut -d: -f1)" -lt "$(grep -n '^apply -f' "$OC_LOG" | head -1 | cut -d: -f1)" ]
+  # Denied: preflight stops in the rbac phase, naming the subresource and namespace; no probe Pod, no guest call.
+  rm -rf "$EVIDENCE_ROOT/fixture-run-001" "$OC_LOG" "$BATS_TMPDIR/apply.log" "$BATS_TMPDIR/guest-agent.log"
+  CAN_I_DENY='--subresource=portforward'; RunPreflight
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'[rbac] RBAC denies '*create*' on the pods/portforward subresource in namespace fixture-ns (needed by virtctl vmexport download --port-forward)'* ]]
+  grep -qxF "$check" "$OC_LOG"
+  if grep -E '^(apply -f|get pod bsod-probe-)' "$OC_LOG"; then false; fi
+  [ ! -e "$BATS_TMPDIR/apply.log" ]; [ ! -e "$BATS_TMPDIR/guest-agent.log" ]
+}
+
+@test 'preflight remote-command failure is actionable and bounded' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log" HANG_VM_GET=1
   mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
   start=$SECONDS; RunPreflight; elapsed=$((SECONDS-start))
   [ "$status" -ne 0 ]; [ "$elapsed" -lt 10 ]
@@ -398,10 +650,10 @@ case "$(jq -r .execute <<<"${qmp}")" in
   (guest-file-close) echo '{"return":{}}';;
   (guest-exec) jq -c .arguments <<<"${qmp}" > "${AGENT_LOG}.last"; echo '{"return":{"pid":4242}}';;
   (guest-exec-status)
-    typeset out='{"windows":true,"dumpParent":true,"minidumpParent":true}'
+    typeset out='{"windows":true,"dumpParent":true,"notMyFault":false}'
     if grep -q -- '"-File"' "${AGENT_LOG}.last"; then
-      out='{"ok":true,"matchesRecommended":true,"current":{"AutoReboot":0},"pageFile":{"adequate":true},"rebootRequired":false}'
-    elif grep -q 'Get-ChildItem' "${AGENT_LOG}.last"; then out='[]'
+      out='{"script":"validate-crash-settings.ps1","action":"validated","ok":true,"matchesRecommended":true,"current":{"AutoReboot":0},"pageFile":{"adequate":true}}'
+    elif grep -q 'MEMORY.DMP' "${AGENT_LOG}.last"; then out='[]'
     fi
     jq -cn --arg out "$(printf '%s' "${out}" | base64 -w0)" '{return:{exited:true,exitcode:0,"out-data":$out}}';;
   (*) echo "unexpected agent command: ${qmp}" >&2; exit 93;;
@@ -414,7 +666,7 @@ EOF
   chmod +x "${BATS_TMPDIR}/mockbin/"{python3,oc,curl,virsh,kubectl}
   run env -i PATH="${BATS_TMPDIR}/mockbin:${PATH}" HOME="${BATS_TMPDIR}" TMPDIR="${BATS_TMPDIR}" KUBECONFIG=/dev/null \
     REAL_PYTHON="${REAL_PYTHON}" EVIDENCE_ROOT="${EVIDENCE_ROOT}" FIXTURE_DIR="${fixtures}" OC_LOG="${OC_LOG}" AGENT_LOG="${AGENT_LOG}" \
-    BSOD_DET__GUEST_AGENT__BIN="${hostDir}/bridge--host-guest.py" \
+    APPLY_LOG="${BATS_TMPDIR}/apply.log" BSOD_DET__GUEST_AGENT__BIN="${hostDir}/bridge--host-guest.py" \
     bash "${hostDir}/preflight-rhov.sh" --ns fixture-ns --vm fixture-vm --out "${EVIDENCE_ROOT}/fixture-run-001" \
       --metadata "${EVIDENCE_ROOT}/fixture-run-001/recovery-metadata.json" --run-id fixture-run-001 \
       --evidence-mount "${EVIDENCE_ROOT}" --evidence-volume-kind pvc --evidence-storage-id fixture-evidence-pvc \
@@ -428,10 +680,10 @@ EOF
   agentCall+='virsh qemu-agent-command --timeout [0-9]+ fixture-ns_fixture-vm \{"execute": "guest-'
   [ "$(grep -cvE "${agentCall}" "${AGENT_LOG}" || true)" -eq 0 ]
   grep -qF -- '--timeout 10 fixture-ns_fixture-vm {"execute": "guest-ping"}' "${AGENT_LOG}"
-  grep -qF '"path": "C:\\Windows\\Temp\\configure-dumps.ps1", "mode": "wb"' "${AGENT_LOG}"
+  grep -qF '"path": "C:\\Windows\\Temp\\validate-crash-settings.ps1", "mode": "wb"' "${AGENT_LOG}"
   grep -qF '"path": "C:\\Windows\\Temp\\crash-control.json", "mode": "wb"' "${AGENT_LOG}"
   # The guest's configured execution policy applies: the bridge adds no -ExecutionPolicy.
-  grep -qF '"arg": ["-NoProfile", "-File", "C:\\Windows\\Temp\\configure-dumps.ps1", "-DataFile", "C:\\Windows\\Temp\\crash-control.json"]' "${AGENT_LOG}"
+  grep -qF '"arg": ["-NoProfile", "-File", "C:\\Windows\\Temp\\validate-crash-settings.ps1", "-dataFile", "C:\\Windows\\Temp\\crash-control.json"]' "${AGENT_LOG}"
   [ "$(grep -ci 'executionpolicy' "${AGENT_LOG}" || true)" -eq 0 ]
 }
 

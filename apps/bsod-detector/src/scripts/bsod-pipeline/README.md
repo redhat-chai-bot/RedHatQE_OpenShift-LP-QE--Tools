@@ -26,20 +26,21 @@ commands; `intentional` mode needs its `exec-crash`, which `bridge--host-guest.p
 
 - **Target VM**: a disposable Windows test VM whose crash and stop are acceptable, with `runStrategy: Manual`, a
   Running VMI with exactly one running virt-launcher Pod, a responding QEMU guest agent, a Block-mode system-disk PVC
-  with a storage class and size, and the crash dump settings described in [`../guest/README.md`](../guest/README.md).
+  with a storage class and size, and the crash dump settings and page file described in
+  [`../guest/README.md`](../guest/README.md) (set with `configure--OS.ps1`; preflight only checks them).
 - **Storage**: a VolumeSnapshot API and a snapshot class (`BSOD_DET__SNAPSHOT__CLASS`, default
   `ocs-storagecluster-rbdplugin-snapclass`) whose driver matches the system disk's provisioner.
-- **Host tools**: `bash`, `oc` (logged in to the cluster), `jq`, `python3` with the `Evtx` (python-evtx) and
-  `volatility3` modules, `timeout`, `setsid`, `findmnt`, `realpath`, `sha256sum`, `sync`, and `virtctl` with the
-  `memory-dump`, `vmexport`, `vnc`, `stop` and `guestfs` commands. `curl` is needed only when preflight bootstraps the
-  QEMU guest agent. Preflight (and, for `setsid`, the watcher) stops when a required tool is missing.
-- **Cluster access**: preflight checks the RBAC it relies on with `oc auth can-i` in the VM's namespace. The watcher
-  and extraction also request memory dumps, create and delete VirtualMachineExports, port-forward to the exporter Pod
-  for the download, take VNC screenshots, stop the VM and run a `virtctl guestfs` helper Pod; preflight does not check
-  those permissions.
-- **Evidence mount**: `BSOD_DET__EVIDENCE__DIR` (default `/mnt/persistent-bsod-evidence`) must be an existing
-  directory, not a symlink. Preflight then validates the mount itself; for a real run it must be the exact target of
-  a distinct, non-root mount that is not `overlay`, `tmpfs`, `ramfs` or `rootfs`.
+- **Host tools**: `bash`, `oc` (logged in to the cluster), `jq`, `python3`, `timeout`, `setsid`, `findmnt`,
+  `realpath`, `sha256sum`, `sync`, and `virtctl` with the `memory-dump`, `vmexport`, `vnc`, `stop` and `guestfs`
+  commands. Preflight (and, for `setsid`, the watcher) stops when a required tool is missing.
+- **Cluster access**: preflight checks the RBAC it relies on with `oc auth can-i` in the VM's namespace, including the
+  `pods/portforward` permission the memory-dump download needs. The watcher and extraction also request memory dumps,
+  create and delete VirtualMachineExports, take VNC screenshots, stop the VM and run a `virtctl guestfs` helper Pod;
+  preflight does not check those other permissions.
+- **Evidence directory**: `BSOD_DET__EVIDENCE__DIR` (default `/mnt/persistent-bsod-evidence`) must be an existing
+  directory, not a symlink; it does not have to be a mount point. Preflight checks the filesystem that contains it
+  (`findmnt -T`): not `overlay`, `tmpfs`, `ramfs` or `rootfs`, a network filesystem for evidence kind `network`, and at
+  least `BSOD_DET__EVIDENCE__MIN_FREE_GIB` (default 20) GiB free.
 - **Recovery image**: `BSOD_DET__RECOVERY__IMAGE` must be digest-pinned (`IMAGE@sha256:<64 hex digits>`). The
   default is a pinned `quay.io/konveyor/oadp-vmfr-access` image.
 
@@ -72,10 +73,10 @@ Both modes:
   files under `TMPDIR` or `/tmp` and normally remove them.
 - Preflight runs and deletes a temporary recovery-image probe Pod, and creates the memory-dump PVC
   (`BSOD_DET__MEMORY__DUMP_PVC`, default `<vm>-memdump`) and the evidence PVC (`BSOD_DET__EVIDENCE__STORAGE_ID`)
-  when they are missing; neither PVC is deleted afterwards. When the QEMU guest agent does not respond, preflight
-  downloads its installer (`BSOD_DET__QEMU_GA_MSI_URL`) and installs it on the guest. It uploads `configure-dumps.ps1`
-  and `crash-control.json` to `C:\Windows\Temp` (left there) and applies the recommended CrashControl registry values
-  on the guest, and it stops when those values need a reboot.
+  when they are missing; neither PVC is deleted afterwards. It installs nothing on the guest: an unresponsive QEMU
+  guest agent stops the run. It uploads the read-only `validate-crash-settings.ps1` and `crash-control.json` to
+  `C:\Windows\Temp` (left there), checks without changing anything that the guest's crash settings and page file match
+  `crash-control.json`, and stops when they do not.
 - Best effort, inside the virt-launcher Pod: hot-adds a `pvpanic-pci` device and persists `on_crash=preserve` in the
   libvirt definition. A failure only leaves a `WARN:` line in the trace.
 - On a detected crash the watcher captures a screenshot, writes a memory dump to the memory-dump PVC and downloads it
@@ -113,8 +114,8 @@ The helpers write `recovery-metadata.json` (preflight), `watcher-ready`, `watche
 | `BSOD_DET__TIMEOUT__ARMED (...) differs from the watcher deadline` | Unset `BSOD_DET__TIMEOUT__ARMED`, or give it the same value; the runner's deadline is `BSOD_DET__ARMED__TIMEOUT`. |
 | `must be digest-pinned` | Use `IMAGE@sha256:<64 hex digits>` in `BSOD_DET__RECOVERY__IMAGE`. |
 | `must be Kubernetes DNS labels` or `must be pvc, network or csi` | Fix the snapshot class, memory-dump PVC, evidence volume kind or storage ID override. |
-| `evidence mount must be an existing non-symlink directory` | Mount the evidence volume, or point `BSOD_DET__EVIDENCE__DIR` at its real path. |
-| `preflight failed with status N` | The preceding `preflight-rhov: ERROR:` line names the refused check (for example `requires a reboot before arming`). 124 means `BSOD_DET__PREFLIGHT__TIMEOUT` expired. |
+| `evidence mount must be an existing non-symlink directory` | Create the evidence directory (it need not be a mount point), or point `BSOD_DET__EVIDENCE__DIR` at its real path. |
+| `preflight failed with status N` | The preceding `preflight-rhov: ERROR:` line names the refused check (for example `guest crash settings do not match the golden image` or `reviewed NotMyFault binary is missing`). 124 means `BSOD_DET__PREFLIGHT__TIMEOUT` expired. |
 | `preflight metadata does not name the launcher Pod and domain` | Preflight wrote incomplete `recovery-metadata.json`; inspect it and start a new run. |
 | `guest dump cleanup command failed or timed out` or `could not be proven` | `intentional` mode only: the guest agent did not confirm that old dumps are gone; nothing was injected. |
 | `watcher exited (status N) before publishing readiness` or `watcher readiness timed out` | Inspect the runner output and, if present, `watcher.log` and `stage-errors.jsonl`; nothing was injected. |
