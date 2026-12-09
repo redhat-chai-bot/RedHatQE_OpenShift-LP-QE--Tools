@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Read offline Windows event logs after bsod-watcher.sh stops the VM.
+# Read offline Windows event logs after watch-crash.sh stops the VM.
 set -euxo pipefail; shopt -s inherit_errexit
 umask 077
 
