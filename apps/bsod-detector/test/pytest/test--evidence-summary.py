@@ -3,7 +3,10 @@ import json
 
 import pytest
 
+from bsod_fixtures import GUARD_FIXTURES
 from bsod_fixtures.artifacts import EvtxBytes, MemoryTargzBytes, PngBytes
+
+pytestmark = pytest.mark.usefixtures(*GUARD_FIXTURES)
 
 # One valid artifact per kind that intentional-rhov requires.
 INTENTIONAL_ARTIFACTS = {

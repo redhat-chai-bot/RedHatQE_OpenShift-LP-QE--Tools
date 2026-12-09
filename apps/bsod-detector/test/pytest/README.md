@@ -57,12 +57,14 @@ Arguments after the script name go to pytest:
 | `test--evidence-summary.py` | `write-summary`: required kinds per mode, result files, checksum manifest (hashes, coverage, malformed, empty and duplicate lines), stage errors, skipped symlinks |
 | `test--decisions.py` | `decision` outcomes and precedence, `AdvanceProgress`, the `progress-step` state file, `ParseDomstats`, and `map-disk` on the shared samples in [`../fixtures/`](../fixtures/) |
 | `test--dump-header.py` (`parser`) | Every code in [`src/data/bugcheck-codes.json`](../../src/data/bugcheck-codes.json), invalid, unknown and truncated dumps, usage errors, the `BSOD_DET__CODES__FILE` override |
-| `test--isolation.py` | The isolation rules below, and that every fixture is registered |
+| `test--isolation.py` | The isolation rules below (inert self-tests), and that every fixture is registered |
 
 ## Isolation
 
 The rules live in [`bsod_fixtures/isolation.py`](bsod_fixtures/isolation.py) and
-[`bsod_fixtures/components.py`](bsod_fixtures/components.py):
+[`bsod_fixtures/components.py`](bsod_fixtures/components.py). They are checks against accidental process or network use
+by this suite and the local scripts it calls, not a security sandbox: code can still reach the operating system in ways
+they do not see (for example through `ctypes` or a C extension), so the suite runs only trusted local code.
 
 - `fxtOfflineModuleGuard` (autouse, module scope, so it also covers module-scoped fixtures) refuses, for each whole test
   module:
@@ -75,18 +77,24 @@ The rules live in [`bsod_fixtures/isolation.py`](bsod_fixtures/isolation.py) and
     example a raw `_socket` connect).
 
   Both raise `ExternalAccessBlocked`. That is not an `Exception`, so broad handlers in the code under test cannot absorb
-  it. The audit hook stays installed for the rest of the pytest process but does nothing outside a suite module. Code
-  that bypasses both layers (for example a C extension starting a process without raising an audit event) is not
-  covered; the tests only call `reliability.py`, which uses neither processes nor sockets.
+  it. The audit hook stays installed for the rest of the pytest process but does nothing outside a suite module. The
+  tests call `reliability.py` in-process, and it uses neither processes nor sockets.
+- Every test module requires `fxtOfflineModuleGuard` and `fxtOfflineGuard` by name (`pytestmark`), so a run without
+  `conftest.py` (for example `--noconftest`) errors at setup instead of running unguarded.
 - `fxtOfflineGuard` (autouse, function scope) gives each test an empty `HOME`, a `KUBECONFIG` that does not exist, and no
   Kubernetes service, proxy or SSH agent variables.
 - The only process the suite starts is `parse-dump-header.sh`, through `RunDumpParser`. It runs only while the guard is
   active, for a working directory under pytest's temporary base, with arguments that are `--dir` or paths inside that
   directory after resolving symlinks; the audit hook admits exactly that one argv. Its environment is minimal, and its
   `PATH` holds stubs that record and refuse `oc`, `kubectl`, `virtctl`, `virsh`, `guestfish`, `ssh`, `scp`, `sftp`,
-  `curl`, `wget`, `nc`, `ncat`, `socat`, `pwsh` and `powershell`, followed by links to exactly the tools above; a
-  recorded call fails the test. There is no general command fixture.
+  `curl`, `wget`, `nc`, `ncat`, `socat`, `pwsh` and `powershell`, followed by links to exactly the eight tools listed
+  under Setup (with `python3`); a recorded call fails the test. There is no general command fixture.
 - `reliability.py` is imported from its file and its commands run in-process; importing it runs nothing.
+- The self-tests in `test--isolation.py` are inert, so a missing guard makes them fail without starting a process or
+  opening a socket: a stand-in is recognized by inspection before it is called, the subprocess helpers run only with
+  `Popen` recognized as the stand-in and its real backend replaced by a sentinel, the audit hook is driven by synthetic
+  `sys.audit` events (which perform no operation), and the parser refusals run with its process start replaced by a
+  sentinel.
 - All inputs are built by [`bsod_fixtures/artifacts.py`](bsod_fixtures/artifacts.py) (headers, chunk CRCs and ELF
   program headers only) or read from the shared samples in `../fixtures/`.
 

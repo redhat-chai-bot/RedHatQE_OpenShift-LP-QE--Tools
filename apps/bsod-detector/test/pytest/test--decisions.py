@@ -5,6 +5,10 @@ import sys
 
 import pytest
 
+from bsod_fixtures import GUARD_FIXTURES
+
+pytestmark = pytest.mark.usefixtures(*GUARD_FIXTURES)
+
 
 @pytest.mark.parametrize(('misses', 'domstate', 'vmiPhase', 'flags', 'exitCode', 'decision', 'reason'), [
     pytest.param(1, 'running', 'Running', ['--pod-present'], 0, 'observe', 'threshold-not-reached', id='below-threshold'),

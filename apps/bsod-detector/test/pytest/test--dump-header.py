@@ -8,10 +8,11 @@ import json
 
 import pytest
 
+from bsod_fixtures import GUARD_FIXTURES
 from bsod_fixtures.artifacts import Pagedu64Bytes
 from bsod_fixtures.components import DATA_DIR, RunDumpParser
 
-pytestmark = pytest.mark.parser
+pytestmark = [pytest.mark.parser, pytest.mark.usefixtures(*GUARD_FIXTURES)]
 
 KNOWN_CODES = sorted(json.loads((DATA_DIR / 'bugcheck-codes.json').read_text(encoding='utf-8'))['codes'].items())
 MINIDUMP_SIGNATURE = b'MDMP\x93\xa7\x00\x00'

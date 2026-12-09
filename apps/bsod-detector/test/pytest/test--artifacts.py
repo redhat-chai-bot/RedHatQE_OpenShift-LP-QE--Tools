@@ -3,6 +3,7 @@ import hashlib
 
 import pytest
 
+from bsod_fixtures import GUARD_FIXTURES
 from bsod_fixtures.artifacts import (
     ElfCoreBytes,
     EvtxBytes,
@@ -10,6 +11,8 @@ from bsod_fixtures.artifacts import (
     Pagedu64Bytes,
     PngBytes,
 )
+
+pytestmark = pytest.mark.usefixtures(*GUARD_FIXTURES)
 
 MINIDUMP_SIGNATURE = b'MDMP\x93\xa7\x00\x00'
 

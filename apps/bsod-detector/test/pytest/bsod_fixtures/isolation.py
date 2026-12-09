@@ -10,6 +10,10 @@ fixtures are covered too):
 Both raise ExternalAccessBlocked. fxtOfflineGuard (autouse, function scope) also gives each test an empty HOME, a
 KUBECONFIG that does not exist and no cluster, proxy or SSH agent variables.
 
+These layers catch accidental process or network use by the suite and the local scripts it calls; they are not a
+security sandbox. Code can still reach the operating system in ways neither layer sees (for example ctypes or a C
+extension), so the suite runs only trusted local code.
+
 The only process allowed is the local dump-header parser: components.RunDumpParser starts it with ORIGINAL_POPEN inside
 AllowProcess, which admits that one argv, and only for a working directory under the suite's temporary base.
 '''
@@ -37,6 +41,15 @@ BLOCKED_AUDIT_EVENTS = frozenset({
     'socket.connect', 'socket.getaddrinfo', 'socket.gethostbyname', 'socket.gethostbyaddr', 'socket.getnameinfo',
     'socket.sendto', 'socket.sendmsg',
 })
+# Python entry points fxtOfflineModuleGuard replaces: (owner, attribute, refused action).
+GUARDED_ATTRIBUTES = (
+    (subprocess, 'Popen', 'starting a process'),
+    *((os, name, f'os.{name}') for name in PROCESS_FUNCTIONS if hasattr(os, name)),
+    (socket.socket, 'connect', 'a socket connection'),
+    (socket.socket, 'connect_ex', 'a socket connection'),
+    (socket, 'create_connection', 'a network connection'),
+    (socket, 'getaddrinfo', 'a name lookup'),
+)
 # Settings that could reach a cluster, a proxy or an SSH agent.
 EXTERNAL_ENV = (
     'KUBERNETES_SERVICE_HOST', 'KUBERNETES_SERVICE_PORT', 'SSH_AUTH_SOCK',
@@ -51,9 +64,13 @@ class ExternalAccessBlocked(BaseException):
 
 
 def Refuse(action: str):
-    '''Return a stand-in that raises ExternalAccessBlocked naming `action`, whatever it is called with.'''
+    '''
+    Return a stand-in that raises ExternalAccessBlocked naming `action`, whatever it is called with. Its
+    `offlineRefusal` attribute holds `action`, so the self-tests recognize it before calling it.
+    '''
     def Blocked(*args, **kwargs):
         raise ExternalAccessBlocked(f'offline suite: {action} is not allowed (args={args!r})')
+    Blocked.offlineRefusal = action
     return Blocked
 
 
@@ -85,14 +102,8 @@ def AllowProcess(argv: list[str]):
 def fxtOfflineModuleGuard(tmp_path_factory):
     '''Refuse processes and connections for the whole test module, including its module-scoped fixtures.'''
     with pytest.MonkeyPatch.context() as patcher:
-        patcher.setattr(subprocess, 'Popen', Refuse('starting a process'))
-        for name in PROCESS_FUNCTIONS:
-            if hasattr(os, name):
-                patcher.setattr(os, name, Refuse(f'os.{name}'))
-        patcher.setattr(socket.socket, 'connect', Refuse('a socket connection'))
-        patcher.setattr(socket.socket, 'connect_ex', Refuse('a socket connection'))
-        patcher.setattr(socket, 'create_connection', Refuse('a network connection'))
-        patcher.setattr(socket, 'getaddrinfo', Refuse('a name lookup'))
+        for (owner, name, action) in GUARDED_ATTRIBUTES:
+            patcher.setattr(owner, name, Refuse(action))
         GUARD_STATE.update(isActive=True, tempRoot=Path(tmp_path_factory.getbasetemp()).resolve())
         try:
             yield
