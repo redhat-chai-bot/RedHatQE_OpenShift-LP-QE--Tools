@@ -13,8 +13,10 @@ These scripts manage the full BSOD detection and artifact extraction pipeline or
 | File | Purpose |
 |------|---------|
 | `preflight-rhov.sh` | Fail-closed pre-run validation; generates recovery metadata |
+| `bsod-watcher.sh` | Crash watcher run by `../bsod-pipeline/bsod-runner.sh`; reaches the guest only through `bridge--host-guest.py` |
 | `watch-crash.sh` | Background BSOD detection & memory capture orchestration |
 | `extract--guest-os--crash-info.sh` | Offline NTFS artifact extraction from stopped guest disk |
+| `bridge--host-guest.py` | QEMU Guest Agent bridge (`ping`, `exec`, `put`, `psfile`) on an explicit, validated target |
 | `guest-agent.py` | Python CLI for QEMU Guest Agent communication (PowerShell tunnel) |
 | `reliability.py` | Artifact validation, decision logic, summary generation |
 | `collect-host-signals.sh` | Parse host-side KVM/Hyper-V crash correlation signals |
@@ -24,75 +26,42 @@ These scripts manage the full BSOD detection and artifact extraction pipeline or
 
 ## Script Overview
 
-### `trigger-bsod-intentional.sh`
+### Pipeline entry point: `../bsod-pipeline/bsod-runner.sh`
 
-**Purpose**: Main orchestration entry point for intentional BSOD testing. Enforces explicit authorization before any destructive action.
+The entry point for one evidence run against a disposable test VM. Its modes (`intentional`, `watch`), gates, environment
+variables, effects and troubleshooting are in [`../bsod-pipeline/README.md`](../bsod-pipeline/README.md). It runs
+`preflight-rhov.sh`, then `bsod-watcher.sh` with the preflight metadata and a readiness file, and uses `guest-agent.py` only for
+its `intentional`-mode dump cleanup and NotMyFault start.
 
-**All steps performed (in order)**:
+---
 
-**Authorization guards (before any action)**
-- Crash type argument `$1` must be supplied — no silent default (destructive operation)
-- Crash type must be one of `0x01..0x09` (NotMyFault supported codes)
-- `BSOD_DET__VM__NAME` and `BSOD_DET__NAMESPACE` must be explicitly set
-- `BSOD_DET__CONFIRM_TARGET` must equal `BSOD_DET__VM__NAME` — prevents accidental wrong-VM runs
-- Evidence root must be non-empty
-- Timeouts must be positive integers
+### `bsod-watcher.sh`
 
-**Initialization**
-- Generates unique `runId` = `YYYYMMDDTHHMMSSz-intentional-PID-RANDOM`
-- Creates `outDir` = `evidenceRoot/runId` (fails if already exists)
-- Creates run-scoped temp dir for guestfish cache (`/tmp/bsod-injector-<runId>.XXXXXX`)
-- Exports `LIBGUESTFS_CACHEDIR` and `LIBGUESTFS_TMPDIR` to run-scoped dir
-- Registers `Cleanup()` on EXIT (kills watcher, removes scoped temp dir)
-- Registers `OnSignal` on INT/TERM (exits with correct signal code)
+**Purpose**: Passive crash watcher started by `bsod-runner.sh` with `--metadata` and `--ready-file`; without `--metadata` it runs
+`preflight-rhov.sh` itself. Run `bsod-watcher.sh --help` for the options.
 
-**Phase 1 — Preflight** (`preflight-rhov.sh`)
-- Runs all 10 preflight checks (see preflight-rhov.sh section)
-- Exports `BSOD_DET__POD__NAME` and `BSOD_DET__DOMAIN__NAME` from metadata
+- Reaches the guest only through `bridge--host-guest.py` next to it, and stops at startup when that file is missing.
+- Arms with one bridge ping and a KubeVirt `Panicked` event watch, then writes the run ID to `--ready-file`.
+- Pings every `--interval` seconds; after `--miss` missed pings, `reliability.py decision` decides from domstate, VMI phase,
+  launcher-pod presence and the event watch whether to capture.
+- Captures `domain-bsod.xml`, a screenshot, the KubeVirt memory dump (downloaded with `--port-forward` through a
+  VirtualMachineExport it creates and then deletes by name and UID) and host signals, monitors dump write progress, stops the
+  VM and runs `extract--guest-os--crash-info.sh --metadata`. It never restarts the VM.
+- `BSOD_DET__TIMEOUT__ARMED` (or the legacy `BSOD_DET__ARMED__TIMEOUT`) must be set; `bsod-runner.sh` sets it.
 
-**Phase 2 — Guest cleanup**
-- Removes `C:\Windows\MEMORY.DMP` and `C:\Windows\Minidump\*.dmp` via guest-agent
-- Verifies cleanup: `memory=false` and `minidumpCount=0` — Die if stale dumps remain
+---
 
-**Phase 3 — Start watcher** (`watch-crash.sh`, background)
-- Starts watcher in background, records `watcherPid`
-- Polls `watcher-ready` file until it contains the run ID (max `readyTimeout` seconds)
-- Die if watcher exits before publishing readiness
+### `bridge--host-guest.py`
 
-**Phase 4 — Inject BSOD** (`notmyfaultc64.exe`)
-- Calls `guest-agent.py exec-crash notmyfaultc64.exe /accepteula /crash <crashType>`
-- Waits up to 90s for QGA to confirm crash delivery (disconnect = success)
+**Purpose**: QEMU Guest Agent bridge with `ping`, `exec`, `put` and `psfile` and no crash launcher. Run
+`bridge--host-guest.py --help` for the target settings and exit statuses.
 
-**Phase 5 — Wait for completion**
-- Waits for watcher background process to exit
-- Die if `watcherStatus != 0`
-- Validates `evidence-summary.json` has `ok=true` and correct `runId`
-
-**Cleanup (EXIT trap)**
-- Kills watcher process if still running
-- Removes run-scoped temp dir (never touches shared paths)
-
-**Environment Variables**:
-
-| Variable | Required | Purpose |
-|---|---|---|
-| `BSOD_DET__VM__NAME` | **Yes** | Target VM — no default |
-| `BSOD_DET__NAMESPACE` | **Yes** | Namespace — no default |
-| `BSOD_DET__CONFIRM_TARGET` | **Yes** | Must equal VM name to authorize crash |
-| `BSOD_DET__EVIDENCE__DIR` | No | Evidence root (default: `/mnt/persistent-bsod-evidence`) |
-| `BSOD_DET__SNAPSHOT__CLASS` | No | Storage snapshot class |
-| `BSOD_DET__MEMORY__DUMP_PVC` | No | Memory dump PVC name |
-| `BSOD_DET__READY__TIMEOUT` | No | Watcher readiness timeout (default: 300s) |
-| `BSOD_DET__PREFLIGHT__TIMEOUT` | No | Preflight timeout (default: 300s) |
-| `BSOD_DET__RECOVERY__IMAGE` | No | Digest-pinned guestfs image |
-
-**Example**:
-```bash
-BSOD_DET__VM__NAME="win2022-vm-hjoshi1" \
-BSOD_DET__NAMESPACE="windows-bsod" \
-BSOD_DET__CONFIRM_TARGET="win2022-vm-hjoshi1" \
-  ../crash-injector/trigger-bsod-intentional.sh 0x01
-```
+- The target comes from `BSOD_DET__NS` (or `BSOD_DET__NAMESPACE`), `BSOD_DET__VM__NAME` and `BSOD_DET__POD__NAME`, validated before
+  any `oc` call; the domain is always `<ns>_<vm>` and nothing is discovered.
+- `psfile` adds no `-ExecutionPolicy` override, so the guest's configured policy applies.
+- `preflight-rhov.sh` and `watch-crash.sh` use it instead of `guest-agent.py` when `BSOD_DET__GUEST_AGENT__BIN` names it.
+  `bsod-runner.sh` reads that variable too, so do not point it at the bridge for an `intentional` run: the bridge has no
+  crash launcher.
 
 ---
 
@@ -138,7 +107,6 @@ virtctl memory-dump remove
 bsod-screenshot.png          (VNC screenshot at crash)
 vm-memory.elf.tar.gz         (primary memory artifact ~1.5GB compressed)
 domain-bsod.xml              (libvirt domain XML captured at crash moment — state=crashed/paused)
-domain.xml                   (pre-crash backup captured in Phase 2b)
 host-signals.json            (host diagnostics)
 launcher-compute.log         (KVM launcher logs)
 watcher.log                  (full execution trace)
@@ -226,7 +194,7 @@ Writes all collected VM/storage/config data needed by downstream scripts.
 | `BSOD_DET__MEMORY__DUMP_PVC` | Memory dump PVC name |
 | `BSOD_DET__SNAPSHOT__CLASS` | Storage snapshot class |
 | `BSOD_DET__COMMAND__TIMEOUT` | Command timeout (default: 30s) |
-| `BSOD_DET__PREFLIGHT__TIMEOUT` | Positive-integer validation only; trigger script currently uses a fixed 1800s preflight timeout |
+| `BSOD_DET__PREFLIGHT__TIMEOUT` | Not read by preflight: its caller's timeout for the whole run (`bsod-runner.sh` 1800s; a watcher that runs preflight itself 300s) |
 
 **Output**: `recovery-metadata.json` — VM name, namespace, pod, domain, PVC names, storage class, storage size, volume mode, recovery image digest, armed epoch, pre-crash dump inventory, evidence mount details
 
@@ -422,20 +390,20 @@ guest-agent.py <cmd>
 ## Execution Flow (Intentional Crash)
 
 ```
-trigger-bsod-intentional.sh
-  ├─ preflight-rhov.sh
+../bsod-pipeline/bsod-runner.sh --mode intentional <crashType>
+  ├─ preflight-rhov.sh --require-trigger
   │    ├─ QGA ping (5 retries)
   │    ├─ configure-dumps.ps1 → verify rebootRequired=false
   │    └─ write recovery-metadata.json
   │
   ├─ Clear and verify stale guest dumps
-  ├─ watch-crash.sh (background)
-  │    ├─ Poll QGA every 5s
+  ├─ bsod-watcher.sh (background)
+  │    ├─ Ping via bridge--host-guest.py every 5s
   │    ├─ Capture decision after QGA miss threshold plus domain/VMI/pod evidence, or current KubeVirt Panicked event
   │    ├─ CaptureScreenshot, CaptureMemory (→ vm-memory.elf.tar.gz)
   │    ├─ CaptureHostSignals
-  │    ├─ WaitDumpMonitor (non-fatal on timeout)
-  │    ├─ StopVM
+  │    ├─ WaitForDumpMonitor (non-fatal on failure)
+  │    ├─ StopVMAndRecover: stop the VM; within 120s confirm Stopped, launcher Pod gone, guest PVC Bound
   │    ├─ extract--guest-os--crash-info.sh
   │    │    ├─ Require target VM printableStatus Stopped
   │    │    ├─ Create guestfs-ntfs pod
@@ -443,10 +411,10 @@ trigger-bsod-intentional.sh
   │    │    ├─ Independent readonly guestfish copy-out per file
   │    │    ├─ Stream mapped guest-fs--crash-info--<partition>.tgz
   │    │    └─ EXIT cleanup once (no final summary invocation)
-  │    ├─ RestartVM
-  │    └─ write evidence-summary.json
+  │    └─ write evidence-summary.json (the VM stays Stopped)
   │
-  └─ Inject BSOD via guest-agent.py exec-crash notmyfaultc64.exe /crash <type> after watcher readiness
+  ├─ Inject BSOD via guest-agent.py exec-crash notmyfaultc64.exe /crash <type> after watcher readiness
+  └─ Require watcher exit 0, an ok evidence-summary.json for this run and a Stopped VM
 ```
 
 ## Environment Variable Convention
@@ -558,7 +526,6 @@ All variables follow Red Hat Chaos Team naming: `BSOD_DET__[<COMPONENT>__]<NAME>
 bsod-screenshot.png           BSOD screenshot at crash
 vm-memory.elf.tar.gz          Primary memory artifact (~1.5GB compressed)
 domain-bsod.xml               Libvirt domain XML captured at crash moment (state=crashed/paused)
-domain.xml                    Pre-crash backup from Phase 2b
 host-signals.json             Host KVM diagnostics
 launcher-compute.log          virt-launcher pod logs
 watcher.log                   Full execution trace

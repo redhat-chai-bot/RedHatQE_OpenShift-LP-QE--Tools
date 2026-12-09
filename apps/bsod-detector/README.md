@@ -17,12 +17,12 @@ Detect, capture, and analyze Blue Screen of Death (BSOD) events on Windows VMs r
 
 ```
 ┌────────────────────────────────────────────────────────────┐
-│               CI / Orchestration Host                       │
-│           trigger-bsod-intentional.sh                       │
+│               CI / Orchestration Host                      │
+│           bsod-pipeline/bsod-runner.sh                     │
 └────────┬───────────────────────────────────────────────────┘
          │
    ┌─────▼──────┐     ┌─────────────────┐     ┌────────────────────┐
-   │ preflight  │     │  watch-crash.sh │     │extract--guest-os-- │
+   │ preflight  │     │ bsod-watcher.sh │     │extract--guest-os-- │
    │ -rhov.sh   │──►  │  (background)   │──►  │crash-info.sh       │
    └─────┬──────┘     └────────┬────────┘     └──────────┬─────────┘
          │                     │                          │
@@ -35,7 +35,7 @@ Detect, capture, and analyze Blue Screen of Death (BSOD) events on Windows VMs r
 
 ## Evidence Directory Contents
 
-By default, each pipeline run writes under `/mnt/persistent-bsod-evidence/`; `BSOD_DET__EVIDENCE__DIR` can select another validated persistent evidence mount:
+By default, each pipeline run writes under `/mnt/persistent-bsod-evidence/`; `BSOD_DET__EVIDENCE__DIR` can select another validated persistent evidence mount. `src/scripts/bsod-pipeline/bsod-runner.sh` runs `bsod-watcher.sh`, which writes the same watcher files as the standalone `watch-crash.sh` named below:
 
 | File | Typical Size | Phase | Produced by | Description |
 |---|---|---|---|---|
@@ -721,8 +721,11 @@ export BSOD_DET__RECOVERY__IMAGE="quay.io/konveyor/oadp-vmfr-access:latest@sha25
 # Get current digest:
 # skopeo inspect docker://quay.io/konveyor/oadp-vmfr-access:latest | jq -r '.Digest'
 
-bash src/scripts/crash-injector/trigger-bsod-intentional.sh 0x01
+# Intentional mode needs NotMyFault at C:\Temp\nmf\notmyfaultc64.exe on the guest; the runner does not stage it.
+bash src/scripts/bsod-pipeline/bsod-runner.sh --mode intentional 0x01
 ```
+
+See [`src/scripts/bsod-pipeline/README.md`](src/scripts/bsod-pipeline/README.md) for the passive `--mode watch` run and all options.
 
 Check result:
 ```bash
@@ -737,31 +740,28 @@ tail -30 $run/watcher.log
 ## Architecture
 
 ```
-trigger-bsod-intentional.sh
+bsod-pipeline/bsod-runner.sh --mode intentional <crashType> | --mode watch
   │
-  ├── Phase 1a: Pre-cleanup — delete stale DVs/PVCs from previous failed runs
-  ├── Phase 1b: Validate notmyfaultc64.exe binary exists on host
-  ├── Phase 2:  preflight-rhov.sh
+  ├── Mode, crash type, confirmation, names, image digest and evidence mount checked before any cluster call
+  ├── preflight-rhov.sh (intentional: --require-trigger, NotMyFault must already be on the guest)
   │               ├── Auto-create memory-dump PVC if missing
   │               ├── Auto-create evidence PVC if missing
   │               ├── QGA ping (5 retries)
   │               ├── Crash dump registry validation (rebootRequired=false)
   │               └── Write recovery-metadata.json
-  ├── Phase 2b: Add pvpanic device via QMP + pre-capture domain.xml + vmi-spec.json
-  ├── Phase 2c: Upload notmyfaultc64.exe to VM via QGA
-  ├── Phase 3:  Guest cleanup — remove stale MEMORY.DMP and Minidump files
-  ├── Phase 4:  watch-crash.sh (background)
-  │               ├── Poll QGA every 5s → BSOD detected
-  │               ├── Capture domain-bsod.xml at crash moment (always overwrites)
-  │               ├── CaptureMemory → vm-memory.elf.tar.gz (progress-monitored)
-  │               ├── CaptureScreenshot, CaptureHostSignals
-  │               ├── WaitDumpMonitor (disk write quiescence)
-  │               ├── StopVM
+  ├── Best-effort pvpanic hot-add + on_crash=preserve; pre-bsod-domain.xml + vmi-spec.json
+  ├── intentional: remove stale MEMORY.DMP and Minidump files and prove they are gone (guest-agent.py)
+  ├── host/bsod-watcher.sh --metadata recovery-metadata.json (background)
+  │               ├── Arm: ping via bridge--host-guest.py, Panicked event watch, publish watcher-ready
+  │               ├── Ping every 5s → crash decision (reliability.py)
+  │               ├── Capture domain-bsod.xml, screenshot, vm-memory.elf.tar.gz, host signals
+  │               ├── Dump progress monitor (disk write quiescence)
+  │               ├── Stop the VM (never restarted)
   │               ├── extract--guest-os--crash-info.sh (metadata-only offline NTFS archive)
-  │               └── RestartVM → evidence-summary.json
-  ├── Phase 5:  Wait for watcher readiness
-  ├── Phase 6:  Inject BSOD via notmyfaultc64.exe /crash <type>
-  └── Phase 7:  Delete memory-dump and evidence PVCs (auto-recreated on next run)
+  │               └── evidence-summary.json
+  ├── Wait for watcher readiness (this run's ID in watcher-ready)
+  ├── intentional: start notmyfaultc64.exe /crash <type> (guest-agent.py)
+  └── Require watcher exit 0, an ok evidence-summary.json for this run and a Stopped VM
 ```
 
 ---
@@ -775,7 +775,7 @@ The pipeline attempts to write the following artifacts under a timestamped direc
 | `recovery-metadata.json` | ~1.2 KB | Pre-BSOD | VM name, namespace, PVC names, storage class, recovery image digest, armed epoch |
 | `watcher-ready` | 42 B | Pre-BSOD | Arming marker — written when watcher begins polling |
 | `vmi-spec.json` | ~13 KB | Pre-BSOD | KubeVirt VMI spec via `oc get vmi -o json` — available even when virt-launcher pod is Failed |
-| `domain.xml` | ~13 KB | Pre-BSOD | Pre-crash domain XML backup captured before injection |
+| `pre-bsod-domain.xml` | ~13 KB | Pre-BSOD | Pre-crash domain XML copy written by `bsod-runner.sh` before arming (removed again if the copy fails) |
 | `bsod-screenshot.png` | ~16 KB | At BSOD | VNC screenshot of the Windows blue screen |
 | `vm-memory.elf.tar.gz` | 1.5–2.5 GB | At BSOD | **Primary dump artifact.** Full physical RAM in ELF ET_CORE format via KubeVirt. Capture is independent of Windows pagefile state but can fail at the API, PVC, export or download stages |
 | `domain-bsod.xml` | ~13 KB | At BSOD | Libvirt domain XML captured at crash detection time (state=crashed/paused) |
@@ -836,11 +836,13 @@ apps/bsod-detector/
 ├── README.md (this file)
 ├── src/
 │   ├── scripts/
-│   │   ├── crash-injector/
+│   │   ├── bsod-pipeline/
 │   │   │   ├── README.md
-│   │   │   └── trigger-bsod-intentional.sh    # Pipeline entry point
+│   │   │   └── bsod-runner.sh                 # Pipeline entry point
 │   │   ├── host/
 │   │   │   ├── README.md
+│   │   │   ├── bsod-watcher.sh                # Watcher run by bsod-runner.sh
+│   │   │   ├── bridge--host-guest.py          # QGA bridge used by bsod-watcher.sh
 │   │   │   ├── watch-crash.sh                 # BSOD detection + memory capture
 │   │   │   ├── preflight-rhov.sh              # Pre-run validation
 │   │   │   ├── extract--guest-os--crash-info.sh       # Offline NTFS extraction
@@ -870,12 +872,13 @@ apps/bsod-detector/
 |---|---|---|---|
 | `BSOD_DET__VM__NAME` | **Yes** | — | Target VM name — no default |
 | `BSOD_DET__NAMESPACE` | **Yes** | — | Kubernetes namespace — no default |
-| `BSOD_DET__CONFIRM_TARGET` | **Yes** | — | Must equal `BSOD_DET__VM__NAME` — authorization guard against wrong-VM crashes |
+| `BSOD_DET__CONFIRM_TARGET` | `intentional` mode | — | Must equal `BSOD_DET__VM__NAME` — authorization guard against wrong-VM crashes |
+| `BSOD_DET__ARMED__TIMEOUT` | Watch mode without a terminal | `3600` | Watcher deadline in seconds; `bsod-runner.sh` passes it to the watcher as `BSOD_DET__TIMEOUT__ARMED` |
 | `BSOD_DET__EVIDENCE__DIR` | No | `/mnt/persistent-bsod-evidence` | Evidence storage root |
 | `BSOD_DET__SNAPSHOT__CLASS` | No | — | Storage snapshot class |
 | `BSOD_DET__MEMORY__DUMP_PVC` | No | — | Memory dump PVC name |
 | `BSOD_DET__COMMAND__TIMEOUT` | No | `30` | Command timeout (seconds) |
 | `BSOD_DET__READY__TIMEOUT` | No | `300` | Watcher readiness timeout |
-| `BSOD_DET__PREFLIGHT__TIMEOUT` | No | `300` | Positive-integer validation only; trigger currently uses a fixed 1800s preflight timeout |
+| `BSOD_DET__PREFLIGHT__TIMEOUT` | No | `1800` | Timeout of the whole preflight run in `bsod-runner.sh`; a watcher that runs preflight itself defaults to `300` |
 | `BSOD_DET__GUEST_FS__CTR_IMG` | No | Pinned nightly tag | `virtctl guestfs` image; no legacy fallback |
 | `BSOD_DET__RECOVERY__IMAGE` | No | — | Digest-pinned recovery image |

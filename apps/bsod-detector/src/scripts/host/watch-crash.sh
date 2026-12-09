@@ -351,7 +351,7 @@ function CrashResponse () {
   Log "corroborated crash/freeze detected (domstate=${state})"
 
   # Capture domain XML at the crash moment — we want state=crashed/paused, not state=running.
-  # The pre-crash copy from trigger Phase 2b is a fallback only.
+  # A pre-crash copy written by the caller, if any, is a fallback only.
   Log "capturing domain-bsod.xml at crash time (state=${state})..."
   if oc --request-timeout=30s exec -n "${ns}" "${pod}" -- virsh dumpxml "${dom}" > "${outDir}/domain-bsod.xml" 2>>"${pipelineLog}" && [[ -s "${outDir}/domain-bsod.xml" ]]; then
     Log "domain-bsod.xml captured at crash time ($(wc -c < "${outDir}/domain-bsod.xml") bytes)"

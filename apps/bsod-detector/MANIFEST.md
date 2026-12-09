@@ -15,7 +15,8 @@ A catalog of what ships in this tool and why each file is kept.
 ### Detect / watch
 | File | Description |
 |---|---|
-| `watch-crash.sh` | Primary KubeVirt entry point. Watch a Windows VM for a natural BSOD/freeze via the guest agent and collect evidence offline. |
+| `watch-crash.sh` | Standalone watcher, not used by `bsod-runner.sh`. Watch a Windows VM for a natural BSOD/freeze via `guest-agent.py` and collect evidence offline. |
+| `bsod-watcher.sh` | Crash watcher run by `bsod-pipeline/bsod-runner.sh`: arms on preflight metadata, pings through `bridge--host-guest.py`, captures evidence, stops the VM and runs the offline extractor. |
 | `preflight-rhov.sh` | Fail-closed platform/guest/RBAC/storage validation plus a short-lived recovery-image capability probe before arming. |
 | `reliability.py` | Pure state-machine, disk-progress, artifact-signature, checksum, and summary primitives. |
 | `extract--guest-os--crash-info.sh` | Snapshot-based RHOV recovery using pre-stop metadata and direct durable streams. |
@@ -29,7 +30,8 @@ A catalog of what ships in this tool and why each file is kept.
 ### Access / lifecycle
 | File | Description |
 |---|---|
-| `guest-agent.py` | Drive a KubeVirt guest via the qemu-guest-agent. |
+| `bridge--host-guest.py` | qemu-guest-agent bridge (`ping`, `exec`, `put`, `psfile`) on an explicit, validated target; used by `bsod-watcher.sh`. |
+| `guest-agent.py` | Drive a KubeVirt guest via the qemu-guest-agent; used by `preflight-rhov.sh`, `watch-crash.sh` and the `intentional`-mode guest commands of `bsod-runner.sh`. |
 
 ---
 
@@ -54,12 +56,11 @@ A catalog of what ships in this tool and why each file is kept.
 
 ---
 
-## src/scripts/crash-injector/ — The Pitcher (test-only)
+## src/scripts/bsod-pipeline/ — pipeline entry point
 
-Quarantined destructive tooling used only to validate the detector against a
-disposable snapshotted test VM. See
-[`src/scripts/crash-injector/README.md`](src/scripts/crash-injector/README.md).
+Runs one evidence run against an explicitly disposable test VM. See
+[`src/scripts/bsod-pipeline/README.md`](src/scripts/bsod-pipeline/README.md).
 
 | File | Description |
 |---|---|
-| `trigger-bsod-intentional.sh` | Intentional BSOD orchestration for an explicitly disposable test VM: preflight, crash injection, watcher and recovery. |
+| `bsod-runner.sh` | `--mode watch` (passive) or `--mode intentional <crashType>` (confirmed NotMyFault crash): preflight, `bsod-watcher.sh` armed, optional injection, then current-run summary and Stopped-VM checks. |
