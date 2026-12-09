@@ -171,14 +171,17 @@ EOF
   cat > "${MOCK_BIN}/real/oc" <<'EOF'
 #!/usr/bin/env bash
 # Mock oc for the shipped watcher and the real bridge: answers the bridge's guest-ping on the synthetic target with an empty QMP
-# return, and ends the pvpanic event watch at once, so the watcher stops before it arms. Anything else fails.
+# return (or, with MOCK_PING_TRANSPORT=fail, refuses it as a transport error), and ends the pvpanic event watch at once, so the
+# watcher stops before it arms. Anything else fails.
 set -euo pipefail; shopt -s inherit_errexit
 typeset eventWatch='--request-timeout=60s get events -n synthetic-ns --watch-only'
 eventWatch+=' --field-selector reason=Panicked,involvedObject.name=synthetic-vm -o name'
 printf 'oc %s\n' "$*" >> "${MOCK_DIR}/calls"
 case "$*" in
   ("${eventWatch}") ;;
-  (*' -- virsh qemu-agent-command --timeout 10 synthetic-ns_synthetic-vm {"execute": "guest-ping"}') printf '{"return": {}}\n';;
+  (*' -- virsh qemu-agent-command --timeout 10 synthetic-ns_synthetic-vm {"execute": "guest-ping"}')
+    [[ "${MOCK_PING_TRANSPORT:-ok}" != fail ]] || { echo 'error: synthetic transport failure' >&2; exit 1; }
+    printf '{"return": {}}\n';;
   (*) printf '%s\n' "$*" >> "${MOCK_DIR}/unexpected"; exit 97;;
 esac
 true
@@ -324,16 +327,17 @@ RunArm() {
   unset "${!BSOD_DET__@}"
   run env PATH="${MOCK_BIN}/arm:${MOCK_BIN}:${PATH}" TMPDIR="${BATS_TMPDIR}" MOCK_PING_STATUS="${pingStatus}" \
     BSOD_DET__TIMEOUT__ARMED=60 "$@" bash "${dir}/bsod-watcher.sh" --ns synthetic-ns --vm synthetic-vm --out "${outDir}" \
-    --metadata "${BATS_TMPDIR}/metadata.json" --run-id synthetic-run
+    --metadata "${BATS_TMPDIR}/metadata.json" --run-id synthetic-run --ready-file "${outDir}/watcher-ready"
   printf '%s\n' "${output}"
   true
 }
 
-# AssertStoppedBeforeArming STAGE_ERROR [mocked|real]: the watcher exited 1 with that one preflight stage error and ran no
-# unexpected command. With the mocked python3 (the default), the evidence summary writer ran last; with the real one, it wrote
-# the evidence summary.
+# AssertStoppedBeforeArming STAGE_ERROR [mocked|real]: the watcher exited 1 with that one preflight stage error, published no
+# readiness (no --ready-file) and ran no unexpected command. With the mocked python3 (the default), the evidence summary writer
+# ran last; with the real one, it wrote the evidence summary.
 AssertStoppedBeforeArming() {
   [ "${status}" -eq 1 ]
+  [ ! -e "${BATS_TMPDIR}/evidence/synthetic-run/watcher-ready" ]
   [ ! -e "${MOCK_DIR}/unexpected" ]
   [ "$(jq -sc 'map([.stage, .error])' "${BATS_TMPDIR}/evidence/synthetic-run/stage-errors.jsonl")" = "[[\"preflight\",\"${1:?}\"]]" ]
   if [[ "${2:-mocked}" == real ]]; then
@@ -525,4 +529,17 @@ AssertBridgePing() {
   [ "$(grep -c '^oc --request-timeout=60s get events ' "${MOCK_DIR}/calls")" -eq 1 ]
   # Running the bridge leaves no bytecode next to the shipped scripts.
   ((hadBytecode)) || [ ! -e "${hostDir}/__pycache__" ]
+}
+
+@test 'watcher arming: a transport failure of the real bridge stops the shipped watcher before the event watch' {
+  # As above, but the mock `oc` refuses the bridge's guest-ping as a transport error: the watcher records the arming failure,
+  # writes the evidence summary and never starts the pvpanic event watch.
+  typeset hostDir="${REPO_ROOT}/src/scripts/host"
+  typeset pingCall='oc -n synthetic-ns exec virt-launcher-synthetic -c compute -- virsh qemu-agent-command --timeout 10'
+  pingCall+=' synthetic-ns_synthetic-vm {"execute": "guest-ping"}'
+  [ -r "${hostDir}/bridge--host-guest.py" ]
+  RunArm "${hostDir}" 0 PATH="${MOCK_BIN}/real:${PATH}" MOCK_PING_TRANSPORT=fail
+  AssertStoppedBeforeArming 'bridge--host-guest.py ping failed before arming' real
+  [ "$(grep 'qemu-agent-command' "${MOCK_DIR}/calls")" = "${pingCall}" ]
+  [ "$(grep -c ' get events ' "${MOCK_DIR}/calls" || true)" -eq 0 ]
 }

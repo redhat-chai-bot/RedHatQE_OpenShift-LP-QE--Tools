@@ -71,9 +71,9 @@ domain XML.
   descriptive fields.
 - `hypervEnlightenments[]`: `name`, `risk` and `element` (the domain XML element; `name` when absent), plus
   descriptive fields.
-- **Consumer:** `src/scripts/host/collect-host-signals.sh` reads both lists; `bsod-watcher.sh` and `watch-crash.sh` run
-  it after they detect a crash or freeze. `BSOD_DET__HOST_SIGNALS__FILE` overrides the path. Each non-null
-  `relatedBugCheck` must resolve in `bugcheck-codes.json`.
+- **Consumer:** `src/scripts/host/collect-host-signals.sh` reads both lists; `bsod-watcher.sh` runs it after it detects
+  a crash or freeze. `BSOD_DET__HOST_SIGNALS__FILE` overrides the path. Each non-null `relatedBugCheck` must resolve in
+  `bugcheck-codes.json`.
 
 ## Windows guest configuration
 

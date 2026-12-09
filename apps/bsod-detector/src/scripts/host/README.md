@@ -14,7 +14,6 @@ These scripts manage the full BSOD detection and artifact extraction pipeline or
 |------|---------|
 | `preflight-rhov.sh` | Fail-closed pre-run validation; generates recovery metadata |
 | `bsod-watcher.sh` | Crash watcher run by `../bsod-pipeline/bsod-runner.sh`; reaches the guest only through `bridge--host-guest.py` |
-| `watch-crash.sh` | Background BSOD detection & memory capture orchestration |
 | `extract--guest-os--crash-info.sh` | Offline NTFS artifact extraction from stopped guest disk |
 | `bridge--host-guest.py` | QEMU Guest Agent bridge (`ping`, `exec`, `put`, `psfile`) on an explicit, validated target |
 | `guest-agent.py` | Python CLI for QEMU Guest Agent communication (PowerShell tunnel) |
@@ -48,6 +47,9 @@ runs `preflight-rhov.sh` itself. Run `bsod-watcher.sh --help` for the options.
   VirtualMachineExport it creates and then deletes by name and UID) and host signals, monitors dump write progress, stops the
   VM and runs `extract--guest-os--crash-info.sh --metadata`. It never restarts the VM.
 - `BSOD_DET__TIMEOUT__ARMED` (or the legacy `BSOD_DET__ARMED__TIMEOUT`) must be set; `bsod-runner.sh` sets it.
+- Output in the run directory: `watcher.log`, `stage-errors.jsonl`, `domain-bsod.xml`, `bsod-screenshot.png`,
+  `vm-memory.elf.tar.gz`, `launcher-compute.log`, `host-signals.json`, the extractor's archive and
+  `evidence-summary.json`, plus the run ID in the `--ready-file`.
 
 ---
 
@@ -59,60 +61,9 @@ runs `preflight-rhov.sh` itself. Run `bsod-watcher.sh --help` for the options.
 - The target comes from `BSOD_DET__NS` (or `BSOD_DET__NAMESPACE`), `BSOD_DET__VM__NAME` and `BSOD_DET__POD__NAME`, validated
   before any `oc` call; the domain is always `<ns>_<vm>` and nothing is discovered.
 - `psfile` adds no `-ExecutionPolicy` override, so the guest's configured policy applies.
-- `preflight-rhov.sh` and `watch-crash.sh` use it instead of `guest-agent.py` when `BSOD_DET__GUEST_AGENT__BIN` names it.
+- `preflight-rhov.sh` uses it instead of `guest-agent.py` when `BSOD_DET__GUEST_AGENT__BIN` names it.
   `bsod-runner.sh` reads that variable too, so do not point it at the bridge for an `intentional` run: the bridge has no
   crash launcher.
-
----
-
-### `watch-crash.sh`
-
-**Purpose**: Background BSOD detection, memory capture, and recovery orchestration.
-
-**Responsibilities**:
-- Poll VM via QGA ping every 5s; detect BSOD when pings exceed miss threshold
-- After the QGA miss threshold, use libvirt `domstate`, VMI phase, launcher-pod presence, and a current KubeVirt `Panicked` event as capture evidence. These signals identify an unresponsive guest but do not independently prove a Windows bug-check.
-- Capture full physical memory via `virtctl memory-dump get` → writes ELF dump to PVC
-- Download ELF dump via `virtctl vmexport download --format gzip` (no port-forward, no token in logs)
-- Clean up stale VirtualMachineExports on same PVC before creating new one
-- Capture VNC screenshot, domain XML, host signals
-- Monitor dump write progress (virsh domstats)
-- Stop VM using `virtctl stop`
-- Call `extract--guest-os--crash-info.sh` for offline NTFS extraction
-- Restart VM after recovery
-- Generate `evidence-summary.json`
-
-**Memory dump flow**:
-```
-virtctl memory-dump get → KubeVirt freezes VM → writes RAM to PVC (ELF ET_CORE, ~1.5GB compressed)
-Create VirtualMachineExport on PVC
-virtctl vmexport download --format gzip --port-forward --insecure → vm-memory.elf.tar.gz
-Delete VirtualMachineExport
-virtctl memory-dump remove
-```
-
-**Why virtctl vmexport download** (replaced port-forward + curl):
-- No token exposed in logs — virtctl resolves auth internally
-- virtctl manages its own port-forward — no connection drops on large files
-- Simpler — 1 command replaces 30+ lines of retry loop + pfPid management
-
-**Developer tools (commented out — run offline)**:
-- `elf2dmp` conversion → `vm-memory-windows.dmp` (17GB — run offline against vm-memory.elf.tar.gz)
-- Volatility3 analysis (windows.info, crashinfo, driverscan, dumpfiles)
-
-**Primary artifact**: `vm-memory.elf.tar.gz` (~1.5GB compressed from 16GB RAM) — KubeVirt captures independently of guest pagefile state, but API, storage, export or download failures can prevent capture.
-
-**Output**:
-```
-bsod-screenshot.png          (VNC screenshot at crash)
-vm-memory.elf.tar.gz         (primary memory artifact ~1.5GB compressed)
-domain-bsod.xml              (libvirt domain XML captured at crash moment — state=crashed/paused)
-host-signals.json            (host diagnostics)
-launcher-compute.log         (KVM launcher logs)
-watcher.log                  (full execution trace)
-stage-errors.jsonl           (per-stage error tracking)
-evidence-summary.json        (final pipeline verdict)
-```
 
 ---
 
@@ -120,7 +71,7 @@ evidence-summary.json        (final pipeline verdict)
 
 **Purpose**: Fail-closed check before a watcher is armed or a crash is injected. Every failed check stops the script with
 `preflight-rhov: ERROR: [<phase>] <message>`, which appears in the xtrace output on stderr, and a nonzero exit. On success
-it writes the recovery metadata that `bsod-watcher.sh`, `watch-crash.sh` and `extract--guest-os--crash-info.sh` read.
+it writes the recovery metadata that `bsod-watcher.sh` and `extract--guest-os--crash-info.sh` read.
 
 **Usage**:
 
@@ -130,16 +81,16 @@ preflight-rhov.sh --ns NS --vm VM --out RUN_DIR --metadata FILE --run-id ID \
     --snap-class CLASS --recovery-image IMAGE@sha256:DIGEST --memory-dump-pvc PVC [--disk-target vda] [--require-trigger]
 ```
 
-Callers: `../bsod-pipeline/bsod-runner.sh` (with `--require-trigger` in `intentional` mode), and `bsod-watcher.sh` or
-`watch-crash.sh` when started without `--metadata`. Each creates `RUN_DIR` inside the evidence directory before it calls
-preflight.
+Callers: `../bsod-pipeline/bsod-runner.sh` (with `--require-trigger` in `intentional` mode), and `bsod-watcher.sh` when started
+without `--metadata`. Each creates `RUN_DIR` inside the evidence directory before it calls preflight.
 
 **Prerequisites**:
 - Local tools: `oc`, `virtctl` (with `memory-dump get` and `memory-dump download`), `jq`, `python3`, `sha256sum`, `findmnt`,
   `timeout`, `realpath`, `sync`.
-- Host helpers in this directory, the ones the watchers run: readable `guest-agent.py` and `reliability.py` (preflight also
-  runs both), and executable `extract--guest-os--crash-info.sh` and `collect-host-signals.sh` (run after a crash). They are required
-  even when `BSOD_DET__GUEST_AGENT__BIN` or the watcher's `BSOD_DET__HOST_SIGNALS__BIN` replaces one of them.
+- Host helpers in this directory: readable `guest-agent.py` (run by preflight and `bsod-runner.sh`) and `reliability.py` (run
+  by preflight and `bsod-watcher.sh`), and executable `extract--guest-os--crash-info.sh` and `collect-host-signals.sh` (run by
+  `bsod-watcher.sh` after a crash). They are required even when `BSOD_DET__GUEST_AGENT__BIN` or the watcher's
+  `BSOD_DET__HOST_SIGNALS__BIN` replaces one of them.
 - Guest inputs: `validate-crash-settings.ps1` and `src/data/crash-control.json`.
 - Cluster: a running VMI whose VM has `runStrategy: Manual`, one running `virt-launcher` Pod, a Block-mode guest PVC, a snapshot
   class whose driver matches the guest PVC provisioner, the VolumeSnapshot API, and the RBAC permissions listed in the script.
@@ -185,14 +136,14 @@ it is missing. That PVC is not what backs the local evidence directory.
 `--evidence-storage-id`, the `findmnt`, filesystem type and free-space checks are skipped and the metadata records a fixed test
 filesystem.
 
-**Port-forward permission**: `bsod-watcher.sh` and `watch-crash.sh` download the memory dump with `virtctl vmexport download
---port-forward -n <namespace>`, which opens a port-forward to the export server Pod: a request to that Pod's `portforward`
-subresource in the VM namespace. Preflight checks it with `oc auth can-i create pods --subresource=portforward -n <namespace>`;
-written as `pods/portforward`, `auth can-i` would check a Pod named `portforward` instead. A denial stops preflight in the
-`rbac` phase, before the probe Pod and any guest call, with an error naming the subresource and the namespace. The check is a
-self access review only. It does not open a port-forward, create an export or grant anything, and it does not check the other
-access the download uses (reading the VirtualMachineExport, its Service and its token Secret, listing Pods), that the export
-server Pod is reachable, or the `get` verb that WebSocket port-forward requests are authorized with on clusters without the
+**Port-forward permission**: `bsod-watcher.sh` downloads the memory dump with `virtctl vmexport download --port-forward -n
+<namespace>`, which opens a port-forward to the export server Pod: a request to that Pod's `portforward` subresource in the VM
+namespace. Preflight checks it with `oc auth can-i create pods --subresource=portforward -n <namespace>`; written as
+`pods/portforward`, `auth can-i` would check a Pod named `portforward` instead. A denial stops preflight in the `rbac` phase,
+before the probe Pod and any guest call, with an error naming the subresource and the namespace. The check is a self access
+review only. It does not open a port-forward, create an export or grant anything, and it does not check the other access the
+download uses (reading the VirtualMachineExport, its Service and its token Secret, listing Pods), that the export server Pod is
+reachable, or the `get` verb that WebSocket port-forward requests are authorized with on clusters without the
 `AuthorizePodWebsocketUpgradeCreatePermission` feature gate (on by default from Kubernetes 1.35).
 
 **Recovery image**: `--recovery-image` (or `BSOD_DET__RECOVERY__IMAGE`) must be digest-pinned: it must end in
@@ -215,7 +166,7 @@ file change. It is used only for the probe Pod and recorded unchanged in the met
 | `BSOD_DET__GUEST_AGENT__BIN` | `python3 guest-agent.py` | Guest-agent command (tests use a stub) |
 
 For `guest-agent.py`, preflight exports `BSOD_DET__NAMESPACE`, `BSOD_DET__VM__NAME`, `BSOD_DET__POD__NAME` and
-`BSOD_DET__DOMAIN__NAME`, the same variables `watch-crash.sh` exports.
+`BSOD_DET__DOMAIN__NAME`.
 
 **Output**: the `--metadata` file (schema 2): `runId`, `outputDir`, `namespace`, `vm`, `launcherPod`, `domain`, `node`,
 `guestPvc`, `diskName`, `diskTarget`, `memoryDumpPvc`, `snapshotClass`, `storageClass`, `storageProvisioner`, `storageSize`,
@@ -302,7 +253,6 @@ guest-fs--crash-info--<partition>.tgz  (archive members: Windows/System32/winevt
 
 | Variable | Purpose |
 |---|---|
-| `BSOD_DET__COMMAND__TIMEOUT` | Command timeout (default: 30s) |
 | `BSOD_DET__GUEST_FS__CTR_IMG` | `virtctl guestfs` image; unset or empty uses the pinned tag, no legacy fallback |
 
 ---
@@ -343,7 +293,7 @@ guest-agent.py <cmd>
 
 **Purpose**: Parse host-side KVM/Hyper-V crash-correlation signals from pre-captured files.
 
-**Called by**: `watch-crash.sh` → `CaptureHostSignals()` with `--log-file launcher-compute.log --domain-xml domain.xml`
+**Called by**: `bsod-watcher.sh` → `CaptureHostSignals()` with `--vm <domain> --log-file launcher-compute.log --domain-xml domain-bsod.xml`
 
 **Responsibilities**:
 - Scan `launcher-compute.log` for Intel split-lock `#AC` trap patterns defined in `host-signals.json`
@@ -487,77 +437,6 @@ INT and TERM exit with status 130 and 143; the EXIT trap still runs.
 
 - `--metadata` file (schema 2) with the VM, launcher Pod, disk/PVC mapping, storage, recovery image, pre-crash inventory
   and evidence filesystem fields.
-
----
-
-### watch-crash.sh
-
-**Purpose**: Background BSOD detection, memory capture, and recovery orchestration.
-
-#### Helper Functions
-
-| Function | Purpose |
-|----------|---------|
-| `CleanupGuestfishCache()` | Remove leftover cache files (file.0x*) from libguestfs operations |
-| `Die()` | Print fatal error and exit with code 1 |
-| `RunTimed()` | Execute with timeout; TERM then KILL after 5s |
-| `Oc()` | Wrapper around kubectl/oc with timeouts |
-| `Log()` | Print timestamped message to stdout and pipeline log file |
-| `RecordError()` | Append error to stage-errors.jsonl JSONL file and log |
-| `Cleanup()` | EXIT trap: kill background processes, remove temp dirs, cleanup cache |
-| `OnSignal()` | Signal trap: record interruption, exit with signal code |
-| `PingOk()` | Check guest liveness via QGA ping (returns exit code 0/1) |
-| `DomainState()` | Query libvirt domain state (running, crashed, paused, etc.) |
-| `WriteSummary()` | Generate evidence-summary.json via reliability.py |
-| `CaptureScreenshot()` | Capture BSOD screenshot via virtctl VNC (60s delay for VNC responsiveness) |
-| `CaptureMemory()` | Orchestrate full memory dump: KubeVirt request → export → download via virtctl vmexport |
-| `CaptureHostSignals()` | Capture domain XML, launcher logs, run host-signal parser |
-| `ProgressSample()` | Poll disk write progress via virsh domstats; update state machine |
-| `MonitorDumpProgress()` | Background loop: poll dump progress every N seconds until complete or timeout |
-| `StartDumpMonitor()` | Validate baseline (must not be complete), start background monitor |
-| `WaitDumpMonitor()` | Wait for background progress monitor to complete |
-| `StopVM()` | Stop VM via virtctl stop, poll until phase=Succeeded/Failed |
-| `RestartVM()` | Restart VM via virtctl start (unless --no-restart flag) |
-| `Recover()` | Invoke extract--guest-os--crash-info.sh for offline NTFS extraction |
-| `CrashResponse()` | Main orchestration: screenshot → memory → host signals → dump monitor → stop → recover → restart → summary |
-
-#### Memory Dump Flow (CaptureMemory)
-
-```
-1. virtctl memory-dump get → KubeVirt freezes VM → writes ELF to PVC
-2. Poll vm.status.memoryDumpRequest.phase until Completed
-3. Clean up stale VirtualMachineExports on this PVC
-4. Create new VirtualMachineExport (HTTP stream)
-5. Poll until export.status.phase=Ready
-6. virtctl vmexport download --format gzip → vm-memory.elf.tar.gz
-7. Validate ELF structure
-8. Delete VirtualMachineExport
-9. virtctl memory-dump remove (cleanup association)
-```
-
-#### Main Watcher Loop (lines 421–449)
-
-1. **Preflight check** (line 422): Ensure guest still responsive before arming
-2. **Arm pvpanic event watcher** (lines 423–428): Background kubectl watch for "Panicked" events
-3. **Signal readiness** (line 427): Write runId to --ready-file if specified
-4. **Detection loop** (lines 430–446):
-   - Ping guest every 5 seconds
-   - On 2+ consecutive failures → collect corroborating evidence (pvpanic, VMI phase, pod status)
-   - reliability.py decision returns "capture" or "continue"
-   - If capture → invoke CrashResponse
-
-#### Output Artifacts
-
-```
-bsod-screenshot.png           BSOD screenshot at crash
-vm-memory.elf.tar.gz          Primary memory artifact (~1.5GB compressed)
-domain-bsod.xml               Libvirt domain XML captured at crash moment (state=crashed/paused)
-host-signals.json             Host KVM diagnostics
-launcher-compute.log          virt-launcher pod logs
-watcher.log                   Full execution trace
-stage-errors.jsonl            Per-stage error tracking
-evidence-summary.json         Final pipeline verdict
-```
 
 ---
 

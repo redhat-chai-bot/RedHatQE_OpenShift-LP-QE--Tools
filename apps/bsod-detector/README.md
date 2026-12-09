@@ -9,7 +9,7 @@ component pull requests into one change against `feat/add-bsod-detector`:
 
 | Pull request | Included |
 |---|---|
-| #65 | `src/scripts/host/bridge--host-guest.py`, the guest-agent bridge `bsod-watcher.sh` uses. `guest-agent.py` is kept for preflight, `watch-crash.sh` and the runner's `intentional`-mode guest commands. |
+| #65 | `src/scripts/host/bridge--host-guest.py`, the guest-agent bridge `bsod-watcher.sh` uses. `guest-agent.py` is kept for preflight and the runner's `intentional`-mode guest commands. |
 | #63 | `src/scripts/host/bsod-watcher.sh`, the passive crash watcher. |
 | #64 | `src/scripts/bsod-pipeline/bsod-runner.sh`, the pipeline entry point; the former crash-injector directory is removed. |
 | #57 | `src/data/crash-control.json`: `DedicatedDumpFile` must be absent; the page file is a `C:` entry of at least RAM + 257 MB. |
@@ -17,6 +17,9 @@ component pull requests into one change against `feat/add-bsod-detector`:
 | #39 | `src/scripts/host/preflight-rhov.sh`: runs that check, accepts a plain evidence directory with a free-space floor, checks the `pods/portforward` permission and keeps the digest-pinned recovery image. It installs nothing on the guest: an unresponsive QEMU guest agent now stops the run instead of being installed. |
 | #38 | `src/scripts/host/reliability.py`: simplified artifact validators (PNG screenshots, PAGEDU64 dumps of at least 0x2000 bytes, KubeVirt ELF memory archives). The commands the scripts use are unchanged; the unused `progress-sequence` is removed, and `intentional-rhov` summaries no longer require `parse-dump-header.json`. |
 | #36 | `src/scripts/host/collect-host-signals.sh`: simplified host-signal parser with the same options. |
+
+The legacy standalone watcher is removed: `bsod-watcher.sh` is the only watcher, and the tests that covered the old one
+now cover `bsod-watcher.sh` or were dropped where they asserted only legacy behaviour.
 
 **Narrowed scope:** only the read-only validation and preflight parts of #8 and #39 are included. Their option to
 download and stage the crash utility on the guest is left out: preflight with `--require-trigger` still only checks
@@ -54,34 +57,34 @@ Trigger behaviour, its prerequisites and its confirmation gates are unchanged.
          │                     │                          │
    QGA ping             virtctl memory-dump          guestfs-ntfs pod
    validate settings    VNC screenshot               guestfish NTFS mount
-   recovery-metadata    domain.xml / host-signals    tar stream → evidence dir
+   recovery-metadata    domain-bsod.xml/host-signals tar stream → evidence dir
 ```
 
 ---
 
 ## Evidence Directory Contents
 
-By default, each pipeline run writes under `/mnt/persistent-bsod-evidence/`; `BSOD_DET__EVIDENCE__DIR` can select another existing evidence directory, which preflight checks for a persistent filesystem and free space. `src/scripts/bsod-pipeline/bsod-runner.sh` runs `bsod-watcher.sh`, which writes the same watcher files as the standalone `watch-crash.sh` named below:
+By default, each pipeline run writes under `/mnt/persistent-bsod-evidence/`; `BSOD_DET__EVIDENCE__DIR` can select another existing evidence directory, which preflight checks for a persistent filesystem and free space. `src/scripts/bsod-pipeline/bsod-runner.sh` runs `bsod-watcher.sh`, which writes the watcher files below:
 
 | File | Typical Size | Phase | Produced by | Description |
 |---|---|---|---|---|
 | `recovery-metadata.json` | ~1.3 KB | Pre-BSOD | `preflight-rhov.sh` | VM name, namespace, PVC names, storage class, recovery image digest, armed epoch |
-| `watcher-ready` | 42 B | Pre-BSOD | `watch-crash.sh` | Arming marker — written when watcher begins polling |
-| `bsod-screenshot.png` | ~37 KB | At BSOD (VM frozen) | `watch-crash.sh` → `virtctl vnc screenshot` | VNC screenshot of the Windows blue screen |
-| `vm-memory.elf.tar.gz` | ~1.5 GB | At BSOD (VM frozen) | `watch-crash.sh` → `virtctl memory-dump get` + `virtctl vmexport download --format gzip` | **Primary memory artifact when capture succeeds.** KubeVirt exports physical RAM in ELF ET_CORE format independently of guest disk/pagefile state; API, PVC, export, or download failures are recorded and validated. Run `elf2dmp` offline to convert for WinDbg / Volatility |
-| `domain.xml` | ~14 KB | At BSOD (VM frozen) | `watch-crash.sh` → `virsh dumpxml` inside virt-launcher | Complete libvirt XML at crash time — CPU, memory, disks, devices. Richer than `oc get vmi -o yaml` |
-| `launcher-compute.log` | ~100–200 KB | At BSOD (VM frozen) | `watch-crash.sh` → `oc logs` on virt-launcher | Raw QEMU/KVM compute logs — split-lock traps, KVM internal errors, device events |
-| `host-signals.json` | ~1.3 KB | At BSOD (VM frozen) | `watch-crash.sh` → `collect-host-signals.sh` | Parsed from `launcher-compute.log` — split-lock count, KVM error count, Hyper-V feature states (tlbflush/ipi/vapic/spinlocks/synictimer), risk assessment |
+| `watcher-ready` | 42 B | Pre-BSOD | `bsod-watcher.sh` | Arming marker — written when watcher begins polling |
+| `bsod-screenshot.png` | ~37 KB | At BSOD (VM frozen) | `bsod-watcher.sh` → `virtctl vnc screenshot` | VNC screenshot of the Windows blue screen |
+| `vm-memory.elf.tar.gz` | ~1.5 GB | At BSOD (VM frozen) | `bsod-watcher.sh` → `virtctl memory-dump get` + `virtctl vmexport download --format gzip --port-forward` | **Primary memory artifact when capture succeeds.** KubeVirt exports physical RAM in ELF ET_CORE format independently of guest disk/pagefile state; API, PVC, export, or download failures are recorded and validated. Run `elf2dmp` offline to convert for WinDbg / Volatility |
+| `domain-bsod.xml` | ~14 KB | At BSOD (VM frozen) | `bsod-watcher.sh` → `virsh dumpxml` inside virt-launcher | Complete libvirt XML at crash time — CPU, memory, disks, devices. Richer than `oc get vmi -o yaml` |
+| `launcher-compute.log` | ~100–200 KB | At BSOD (VM frozen) | `bsod-watcher.sh` → `oc logs` on virt-launcher | Raw QEMU/KVM compute logs — split-lock traps, KVM internal errors, device events |
+| `host-signals.json` | ~1.3 KB | At BSOD (VM frozen) | `bsod-watcher.sh` → `collect-host-signals.sh` | Parsed from `launcher-compute.log` — split-lock count, KVM error count, Hyper-V feature states (tlbflush/ipi/vapic/spinlocks/synictimer), risk assessment |
 | `guest-fs--crash-info--<partition>.tgz` | varies | After VM stopped | `extract--guest-os--crash-info.sh` | Recursive source-to-destination mapping: raw pagefile.sys bytes stored as MEMORY.DMP plus EVTX files; no conversion, loose outputs or automatic unpacking |
-| `stage-errors.jsonl` | 0 B (success) | Throughout | `watch-crash.sh` | Watcher stage failures. Extraction does not append entries; native extraction output is inherited by the watcher log. |
-| `evidence-summary.json` | ~3 KB | End of pipeline | `watch-crash.sh` → `reliability.py write-summary` | Final pipeline verdict: `ok: true/false`, missing artifact types, invalid artifacts |
-| `watcher.log` | ~100–120 KB | Throughout | `watch-crash.sh` | Full timestamped execution trace of the entire pipeline |
+| `stage-errors.jsonl` | 0 B (success) | Throughout | `bsod-watcher.sh` | Watcher stage failures. Extraction does not append entries; native extraction output is inherited by the watcher log. |
+| `evidence-summary.json` | ~3 KB | End of pipeline | `bsod-watcher.sh` → `reliability.py write-summary` | Final pipeline verdict: `ok: true/false`, missing artifact types, invalid artifacts |
+| `watcher.log` | ~100–120 KB | Throughout | `bsod-watcher.sh` | Full timestamped execution trace of the entire pipeline |
 
 **Timing overview**:
 ```
 Pre-BSOD     → recovery-metadata.json, watcher-ready
 At BSOD      → bsod-screenshot.png, vm-memory.elf.tar.gz (~5–10 min),
-               domain.xml, launcher-compute.log, host-signals.json
+               domain-bsod.xml, launcher-compute.log, host-signals.json
 After stop   → guest-fs--crash-info--<partition>.tgz (requested EVTX archive members),
                (no JSON/parser/checksum outputs)
 End          → stage-errors.jsonl, evidence-summary.json, watcher.log
@@ -181,7 +184,7 @@ vol -f memory-windows.dmp windows.driverscan.DriverScan
 
 **Why this is primary**: KubeVirt captures RAM directly from QEMU, independent of Windows pagefile, BSOD staging, or reboot state. Capture still depends on the KubeVirt API, PVC, export, and download stages succeeding; failures are recorded and validated.
 
-#### `domain.xml` (14 KB — Libvirt domain definition)
+#### `domain-bsod.xml` (14 KB — Libvirt domain definition)
 **What it contains**: Complete QEMU/KVM configuration at crash time.
 
 **Key sections**:
@@ -222,9 +225,9 @@ vol -f memory-windows.dmp windows.driverscan.DriverScan
 **How to query**:
 ```bash
 # Extract specific fields
-grep -A5 "<cpu>" domain.xml  # CPU config
-grep "<driver" domain.xml     # Disk/device drivers
-grep "<emulator>" domain.xml  # QEMU version
+grep -A5 "<cpu>" domain-bsod.xml  # CPU config
+grep "<driver" domain-bsod.xml     # Disk/device drivers
+grep "<emulator>" domain-bsod.xml  # QEMU version
 ```
 
 #### `launcher-compute.log` (138 KB — Raw virt-launcher/QEMU logs)
@@ -872,7 +875,6 @@ apps/bsod-detector/
 │   │   │   ├── README.md
 │   │   │   ├── bsod-watcher.sh                # Watcher run by bsod-runner.sh
 │   │   │   ├── bridge--host-guest.py          # QGA bridge used by bsod-watcher.sh
-│   │   │   ├── watch-crash.sh                 # BSOD detection + memory capture
 │   │   │   ├── preflight-rhov.sh              # Pre-run validation
 │   │   │   ├── extract--guest-os--crash-info.sh       # Offline NTFS extraction
 │   │   │   ├── guest-agent.py                 # QGA PowerShell tunnel
@@ -908,7 +910,6 @@ apps/bsod-detector/
 | `BSOD_DET__EVIDENCE__MIN_FREE_GIB` | No | `20` | Free space preflight requires on the filesystem that contains the evidence directory (0 disables) |
 | `BSOD_DET__SNAPSHOT__CLASS` | No | — | Storage snapshot class |
 | `BSOD_DET__MEMORY__DUMP_PVC` | No | — | Memory dump PVC name |
-| `BSOD_DET__COMMAND__TIMEOUT` | No | `30` | Command timeout (seconds) |
 | `BSOD_DET__READY__TIMEOUT` | No | `300` | Watcher readiness timeout |
 | `BSOD_DET__PREFLIGHT__TIMEOUT` | No | `1800` | Timeout of the whole preflight run in `bsod-runner.sh`; a watcher that runs preflight itself defaults to `300` |
 | `BSOD_DET__GUEST_FS__CTR_IMG` | No | Pinned nightly tag | `virtctl guestfs` image; no legacy fallback |

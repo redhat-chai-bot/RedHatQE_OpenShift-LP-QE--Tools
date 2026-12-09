@@ -340,7 +340,7 @@ BRIDGE_TARGETS = {
     'explicit': {
         'BSOD_DET__NS': 'fixture-ns', 'BSOD_DET__VM__NAME': 'fixture-vm', 'BSOD_DET__POD__NAME': 'virt-launcher-fixture-vm-abcde',
     },
-    # The names preflight-rhov.sh and watch-crash.sh export.
+    # The names preflight-rhov.sh exports (bsod-runner.sh passes them on to the watcher).
     'callerExport': {
         'BSOD_DET__NAMESPACE': 'fixture-ns', 'BSOD_DET__VM__NAME': 'fixture-vm',
         'BSOD_DET__POD__NAME': 'virt-launcher-fixture-vm-abcde', 'BSOD_DET__DOMAIN__NAME': 'fixture-ns_fixture-vm',

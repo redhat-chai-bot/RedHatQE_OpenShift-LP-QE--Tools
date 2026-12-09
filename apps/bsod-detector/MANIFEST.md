@@ -15,7 +15,6 @@ A catalog of what ships in this tool and why each file is kept.
 ### Detect / watch
 | File | Description |
 |---|---|
-| `watch-crash.sh` | Standalone watcher, not used by `bsod-runner.sh`. Watch a Windows VM for a natural BSOD/freeze via `guest-agent.py` and collect evidence offline. |
 | `bsod-watcher.sh` | Crash watcher run by `bsod-pipeline/bsod-runner.sh`: arms on preflight metadata, pings through `bridge--host-guest.py`, captures evidence, stops the VM and runs the offline extractor. |
 | `preflight-rhov.sh` | Fail-closed platform/guest/RBAC/storage validation plus a short-lived recovery-image capability probe before arming. |
 | `reliability.py` | Pure state-machine, disk-progress, artifact-signature, checksum, and summary primitives. |
@@ -31,7 +30,7 @@ A catalog of what ships in this tool and why each file is kept.
 | File | Description |
 |---|---|
 | `bridge--host-guest.py` | qemu-guest-agent bridge (`ping`, `exec`, `put`, `psfile`) on an explicit, validated target; used by `bsod-watcher.sh`. |
-| `guest-agent.py` | Drive a KubeVirt guest via the qemu-guest-agent; used by `preflight-rhov.sh`, `watch-crash.sh` and the `intentional`-mode guest commands of `bsod-runner.sh`. |
+| `guest-agent.py` | Drive a KubeVirt guest via the qemu-guest-agent; used by `preflight-rhov.sh` and the `intentional`-mode guest commands of `bsod-runner.sh`. |
 
 ---
 

@@ -2,7 +2,7 @@
 '''Behavioral contract: preflight-rhov.sh requires the guest OS extractor.
 
 ``preflight-rhov.sh`` checks that ``extract--guest-os--crash-info.sh`` is present
-next to it before it runs any required tool, because ``watch-crash.sh`` later
+next to it before it runs any required tool, because ``bsod-watcher.sh`` later
 runs that extractor for recovery. These tests copy the host script directory
 into an isolated mirror and run the real preflight script there. ``PATH``
 contains only stub commands for the tools preflight requires (each records its
@@ -26,8 +26,8 @@ Out of scope here, because existing tests exercise it:
   line, ``--help``): ``test_recovery.py`` executes the extractor by path, for
   example in ``test_Extractor_HelpSucceedsAndRejectsUnknownOrRemovedOptions``;
 * the watcher's call into the extractor: ``test_recovery.py`` and
-  ``test_recursive_mapping.py`` run ``watch-crash.sh``'s ``Recover`` function
-  against the real extractor.
+  ``test_recursive_mapping.py`` run the extractor call of ``bsod-watcher.sh``
+  (``WatcherDispatchCommand``) against the real extractor.
 
 Limits: ``requiredTools`` mirrors the tools preflight requires before its helper
 check. If preflight starts requiring another tool, or runs another external

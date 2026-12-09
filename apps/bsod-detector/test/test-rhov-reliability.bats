@@ -118,7 +118,7 @@ FIXTURE_IMAGE='registry.test/recovery:latest@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 # Optional inputs: preflightBin (default: in-tree script), validatorOverride (unset: the inert fixture;
 # empty: discover by name), configureDumpsOverride, preflightOut (default: a pre-created
-# $EVIDENCE_ROOT/<run ID>, as bsod-runner.sh and the watchers create it), minFreeGiB,
+# $EVIDENCE_ROOT/<run ID>, as bsod-runner.sh and bsod-watcher.sh create it), minFreeGiB,
 # recoveryImage (default: FIXTURE_IMAGE; empty: no --recovery-image flag), recoveryImageEnv
 # (BSOD_DET__RECOVERY__IMAGE), preflightRunId (default: fixture-run-001), requireTrigger (default 1:
 # pass --require-trigger) and GUEST_NMF (default true: the guest reports a provisioned NotMyFault).
@@ -141,7 +141,6 @@ RunPreflight() {
     BSOD_DET__VALIDATE__CRASH_SETTINGS="${validatorOverride-$BATS_TMPDIR/guest/validate-crash-settings.ps1}" \
     BSOD_DET__CONFIGURE__DUMPS="${configureDumpsOverride:-}" BSOD_DET__EVIDENCE__MIN_FREE_GIB="${minFreeGiB:-}" \
     BSOD_DET__RECOVERY__IMAGE="${recoveryImageEnv:-}" \
-    BSOD_DET__COMMAND__TIMEOUT="${BSOD_COMMAND_TIMEOUT:-2}" \
     bash "${preflightBin:-$hostDir/preflight-rhov.sh}" --ns fixture-ns --vm fixture-vm --out "$out" \
       --metadata "$out/recovery-metadata.json" --run-id "$runId" \
       --evidence-mount "$EVIDENCE_ROOT" --evidence-volume-kind pvc --evidence-storage-id fixture-evidence-pvc \
@@ -173,7 +172,7 @@ RunPreflight() {
   jq -se 'map(select(.kind == "Pod")) | length == 1 and (.[0].spec.automountServiceAccountToken == false) and
     (.[0].spec.containers[0].securityContext | .runAsNonRoot == true and .seccompProfile.type == "RuntimeDefault" and
      .allowPrivilegeEscalation == false and .readOnlyRootFilesystem == true and .capabilities.drop == ["ALL"])' "$BATS_TMPDIR/apply.log"
-  # guest-agent.py receives the namespace, VM, launcher Pod and domain it reads (same names watch-crash.sh exports).
+  # guest-agent.py receives the namespace, VM, launcher Pod and domain it reads.
   grep -qx 'fixture-ns|fixture-vm|virt-launcher-fixture-vm-current|fixture-ns_fixture-vm|ping' "$BATS_TMPDIR/guest-agent.log"
   grep -q "|psfile $BATS_TMPDIR/guest/validate-crash-settings.ps1 .* -dataFile C:.Windows.Temp.crash-control.json\$" "$BATS_TMPDIR/guest-agent.log"
 }
@@ -276,7 +275,7 @@ RunPreflight() {
     [ ! -e "$BATS_TMPDIR/guest-agent.log" ]; [ ! -e "$preflightOut" ]
   done
   # The default image bsod-runner.sh passes (tag plus digest) with a run ID in its format reaches the probe
-  # Pod and the metadata unchanged, next to the fields the runner and watch-crash.sh read.
+  # Pod and the metadata unchanged, next to the fields the runner and bsod-watcher.sh read.
   recoveryImage='quay.io/konveyor/oadp-vmfr-access:latest@sha256:e26c74ce8957768bd0bca7fdec01e28874c834cfdbea6fb9e8a5136ec7548cf0'
   preflightRunId=20261208T101500Z-intentional-4242-17; preflightOut="$EVIDENCE_ROOT/$preflightRunId"; mkdir "$preflightOut"
   RunPreflight
@@ -538,17 +537,13 @@ WriteElfMemoryFixture() {
 }
 
 # bridge--host-guest.py (run by bsod-watcher.sh; guest-agent.py stays for its other callers). Reachable: only an inert,
-#   logging `oc` stand-in that answers agent commands with the inline replies below (and, if ALLOW_EVENT_WATCH=1, an
-#   empty Panicked event watch), and virsh/virtctl/kubectl/curl stubs that exit 97. Anything else is recorded and refused.
+#   logging `oc` stand-in that answers agent commands with the inline replies below, and virsh/virtctl/kubectl/curl
+#   stubs that exit 97. Anything else is recorded and refused.
 MakeBridgeMocks() {
   typeset -g bridgeLog="${BATS_TMPDIR}/bridge-oc.log" blockedLog="${BATS_TMPDIR}/blocked.log"
   cat > "${BATS_TMPDIR}/mockbin/oc" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${BRIDGE_OC_LOG:?}"
-if [[ "${ALLOW_EVENT_WATCH:-0}" == 1 && "${1:-}" == --request-timeout=* &&
-      "${*:2}" == 'get events -n fixture-ns --watch-only --field-selector reason=Panicked,involvedObject.name=fixture-vm -o name' ]]; then
-  exit 0
-fi
 # Agent command: -n NS exec POD -c compute -- virsh qemu-agent-command --timeout S DOMAIN QMP.
 if [[ "$#" -ne 13 || "$1 $3 $5 $6 $7 $8 $9 ${10}" != '-n exec -c compute -- virsh qemu-agent-command --timeout' ]]; then
   printf 'oc %s\n' "$*" >> "${BLOCKED_LOG:?}"; echo "unexpected oc: $*" >&2; exit 92
@@ -687,145 +682,6 @@ EOF
   [ "$(grep -ci 'executionpolicy' "${AGENT_LOG}" || true)" -eq 0 ]
 }
 
-@test 'watch-crash.sh as shipped pings through bridge--host-guest via BSOD_DET__GUEST_AGENT__BIN on its exported target before arming' {
-  MakeBridgeMocks; WriteWatcherMetadata
-  typeset outDir="${BATS_TMPDIR}/evidence/fixture-watch-001"
-  typeset ping='-n fixture-ns exec launcher -c compute -- virsh qemu-agent-command --timeout 10 fixture-ns_fixture-vm {"execute": "guest-ping"}'
-  typeset -a watchArr=(env ALLOW_EVENT_WATCH=1 BSOD_DET__GUEST_AGENT__BIN="${hostDir}/bridge--host-guest.py"
-    bash "${hostDir}/watch-crash.sh" --ns fixture-ns --vm fixture-vm --out "${outDir}" --metadata "${BATS_TMPDIR}/metadata.json"
-    --run-id fixture-watch-001 --ready-file "${outDir}/ready" --interval 1 --miss 1)
-  # The empty event watch exits at once, so the watcher stops right after its arming ping.
-  RunBridgeEnv "${watchArr[@]}"
-  [ "${status}" -eq 1 ]
-  [ "$(jq -r .error "${outDir}/stage-errors.jsonl")" = 'event watcher exited before arming' ]
-  typeset eventWatch='--request-timeout=3600s get events -n fixture-ns --watch-only --field-selector reason=Panicked,involvedObject.name=fixture-vm -o name'
-  [ "$(<"${bridgeLog}")" = "${ping}"$'\n'"${eventWatch}" ]
-  # An agent transport failure stops it before the event watch.
-  rm -f "${bridgeLog}"
-  BRIDGE_REPLY=fail RunBridgeEnv "${watchArr[@]}"
-  [ "${status}" -eq 1 ]
-  [ "$(jq -r .error "${outDir}/stage-errors.jsonl")" = 'qemu guest agent became unavailable before arming' ]
-  [ "$(<"${bridgeLog}")" = "${ping}" ]
-  [ ! -e "${outDir}/ready" ]; [ ! -e "${blockedLog}" ]
-}
-
-MakeWatcherMocks() {
-  cat > "$BATS_TMPDIR/mockbin/guest-agent" <<'EOF'
-#!/usr/bin/env bash
-count=0; [[ ! -f "$PING_COUNT" ]] || count="$(<"$PING_COUNT")"; count=$((count+1)); echo "$count" > "$PING_COUNT"
-if ((count == 1)); then sleep "${FIRST_PING_DELAY:-0}"; exit 0; fi
-exit 1
-EOF
-  cat > "$BATS_TMPDIR/mockbin/virtctl" <<'EOF'
-#!/usr/bin/env bash
-printf 'virtctl %s\n' "$*" >> "$CALL_LOG"
-if [[ "$1 $2" == 'vnc screenshot' ]]; then
-  for arg in "$@"; do [[ "$arg" == --file=* ]] && file="${arg#--file=}"; done
-  "$REAL_PYTHON" -c 'import struct,sys,zlib; c=lambda k,p:struct.pack(">I",len(p))+k+p+struct.pack(">I",zlib.crc32(k+p)&0xffffffff); open(sys.argv[1],"wb").write(b"\x89PNG\r\n\x1a\n"+c(b"IHDR",struct.pack(">II5B",1,1,8,2,0,0,0))+c(b"IEND",b""))' "$file"; exit 0
-fi
-if [[ "$1 $2" == 'memory-dump download' ]]; then
-  for arg in "$@"; do [[ "$arg" == --output=* ]] && file="${arg#--output=}"; done
-  "$REAL_PYTHON" -c 'import struct,sys; d=bytearray(124); d[:16]=b"\x7fELF\x02\x01\x01"+bytes(9); struct.pack_into("<H",d,0x10,4); struct.pack_into("<Q",d,0x20,64); struct.pack_into("<H",d,0x34,64); struct.pack_into("<HH",d,0x36,56,1); struct.pack_into("<IIQ",d,64,1,0,120); struct.pack_into("<Q",d,96,4); d[120:]=b"CORE"; open(sys.argv[1],"wb").write(d)' "$file"; exit 0
-fi
-if [[ "$1" == stop ]]; then touch "$STOPPED"; fi
-exit 0
-EOF
-  cat > "$BATS_TMPDIR/mockbin/oc" <<'EOF'
-#!/usr/bin/env bash
-[[ "${1:-}" == --request-timeout=* ]] && shift
-printf 'oc %s\n' "$*" >> "$CALL_LOG"
-if [[ "$1 $2" == 'get events' ]]; then sleep 60; exit 0; fi
-if [[ "$1 $2" == 'exec -n' && "$*" == *'virsh domstate'* ]]; then [[ "${BLOCK_DOMSTATE:-0}" == 1 ]] && sleep 30; echo paused; exit 0; fi
-if [[ "$1 $2" == 'exec -n' && "$*" == *'virsh domstats'* ]]; then
-  count=0; [[ ! -f "$STAT_COUNT" ]] || count="$(<"$STAT_COUNT")"; count=$((count+1)); echo "$count" > "$STAT_COUNT"
-  value=100; ((count >= 2)) && value=200; printf 'block.0.name=vda\nblock.0.wr.bytes=%s\n' "$value"; exit 0
-fi
-if [[ "$1 $2" == 'exec -n' && "$*" == *'virsh dumpxml'* ]]; then echo '<domain><devices/></domain>'; exit 0; fi
-if [[ "$1 $2" == 'logs -n' ]]; then echo 'fixture compute log'; exit 0; fi
-if [[ "$1 $2" == 'get vm' ]]; then printf Completed; exit 0; fi
-if [[ "$1 $2" == 'get vmi' ]]; then [[ -f "$STOPPED" ]] || printf Running; exit 0; fi
-if [[ "$1 $2" == 'get pod' ]]; then exit 0; fi
-exit 92
-EOF
-  cat > "$BATS_TMPDIR/mockbin/host-signals" <<'EOF'
-#!/usr/bin/env bash
-echo '{"ok":true}'
-EOF
-  cat > "$BATS_TMPDIR/mockbin/recovery" <<'EOF'
-#!/usr/bin/env bash
-[[ "$1" == --metadata && "$#" == 2 ]] || exit 2
-out="$(jq -er .outputDir "$2")"
-"$REAL_PYTHON" -c 'import struct,sys,pathlib; p=pathlib.Path(sys.argv[1]); d=bytearray(8192); d[:8]=b"PAGEDU64"; struct.pack_into("<I",d,0x38,10); (p/"MEMORY.DMP").write_bytes(d); e=bytearray(4096); e[:8]=b"ElfFile\x00"; struct.pack_into("<I",e,0x78,4096); (p/"System.evtx").write_bytes(e)' "$out"
-echo '{"ok":true}' > "$out/parse-dump-header.json"
-echo '{"ok":true}' > "$out/events.json"
-echo fixture > "$out/recovery.log"
-echo fixture > "$out/checksums.sha256"
-EOF
-  chmod +x "$BATS_TMPDIR/mockbin/guest-agent" "$BATS_TMPDIR/mockbin/virtctl" "$BATS_TMPDIR/mockbin/oc" "$BATS_TMPDIR/mockbin/host-signals" "$BATS_TMPDIR/mockbin/recovery"
-}
-
-WriteWatcherMetadata() {
-  mkdir -p "$BATS_TMPDIR/evidence/fixture-watch-001"
-  jq -n --arg out "$BATS_TMPDIR/evidence/fixture-watch-001" \
-    '{runId:"fixture-watch-001",outputDir:$out,namespace:"fixture-ns",vm:"fixture-vm",launcherPod:"launcher",domain:"fixture-ns_fixture-vm",node:"node",diskTarget:"vda",memoryDumpPvc:"memory-pvc"}' > "$BATS_TMPDIR/metadata.json"
-}
-
-RunWatcher() {
-  run env PATH="$BATS_TMPDIR/mockbin:$PATH" REAL_PYTHON="$REAL_PYTHON" CALL_LOG="$BATS_TMPDIR/calls.log" PING_COUNT="$BATS_TMPDIR/pings" STAT_COUNT="$BATS_TMPDIR/stats" STOPPED="$BATS_TMPDIR/stopped" \
-    BLOCK_DOMSTATE="${BLOCK_DOMSTATE:-0}" BSOD_DET__GUEST_AGENT__BIN="$BATS_TMPDIR/mockbin/guest-agent" BSOD_DET__HOST_SIGNALS__BIN="$BATS_TMPDIR/mockbin/host-signals" \
-    BSOD_COMMAND_TIMEOUT=1 BSOD_CAPTURE_TIMEOUT=5 BSOD_MEMORY_CAPTURE_TIMEOUT=5 BSOD_RECOVERY_TIMEOUT=10 BSOD_ARMED_TIMEOUT=20 \
-    bash "$hostDir/watch-crash.sh" --ns fixture-ns --vm fixture-vm --out "$BATS_TMPDIR/evidence/fixture-watch-001" \
-      --metadata "$BATS_TMPDIR/metadata.json" --run-id fixture-watch-001 --ready-file "$BATS_TMPDIR/evidence/fixture-watch-001/ready" --interval 1 --miss 1 --idle-samples 2 --quiesce-wait 10
-}
-
-@test 'ARCHIVED: watcher arms, samples before capture, and completes fixture recovery' {
-  skip 'legacy end-to-end fixture assumes old timing/recovery mocks; current watcher integration simulation is not implemented'
-  MakeWatcherMocks; WriteWatcherMetadata; RunWatcher
-  [ "$status" -eq 0 ]
-  [ "$(<"$BATS_TMPDIR/evidence/fixture-watch-001/ready")" = fixture-watch-001 ]
-  [ "$(jq -r .ok "$BATS_TMPDIR/evidence/fixture-watch-001/evidence-summary.json")" = true ]
-  statLine="$(grep -n 'virsh domstats' "$BATS_TMPDIR/calls.log" | head -1 | cut -d: -f1)"
-  shotLine="$(grep -n 'virtctl vnc screenshot' "$BATS_TMPDIR/calls.log" | head -1 | cut -d: -f1)"
-  [ "$statLine" -lt "$shotLine" ]
-  grep -q 'virtctl memory-dump get' "$BATS_TMPDIR/calls.log"
-  grep -q 'virtctl memory-dump download' "$BATS_TMPDIR/calls.log"
-  ! grep -q '/dev/stdout' "$BATS_TMPDIR/calls.log"
-}
-
-@test 'ARCHIVED: blocked remote state call times out and never stops the VM' {
-  skip 'legacy end-to-end fixture assumes old timing/recovery mocks; current watcher integration simulation is not implemented'
-  MakeWatcherMocks; WriteWatcherMetadata; BLOCK_DOMSTATE=1; RunWatcher
-  [ "$status" -ne 0 ]
-  ! grep -q 'virtctl stop' "$BATS_TMPDIR/calls.log"
-  grep -q 'ambiguous or unavailable crash evidence' "$BATS_TMPDIR/evidence/fixture-watch-001/stage-errors.jsonl"
-}
-
-@test 'ARCHIVED: readiness waits for ping/event arming and TERM exits instead of resuming' {
-  skip 'legacy end-to-end fixture assumes old timing/recovery mocks; current watcher integration simulation is not implemented'
-  MakeWatcherMocks; WriteWatcherMetadata
-  env PATH="$BATS_TMPDIR/mockbin:$PATH" REAL_PYTHON="$REAL_PYTHON" CALL_LOG="$BATS_TMPDIR/calls.log" PING_COUNT="$BATS_TMPDIR/pings" STAT_COUNT="$BATS_TMPDIR/stats" STOPPED="$BATS_TMPDIR/stopped" FIRST_PING_DELAY=2 \
-    BSOD_DET__GUEST_AGENT__BIN="$BATS_TMPDIR/mockbin/guest-agent" BSOD_DET__HOST_SIGNALS__BIN="$BATS_TMPDIR/mockbin/host-signals" BSOD_ARMED_TIMEOUT=30 \
-    bash "$hostDir/watch-crash.sh" --ns fixture-ns --vm fixture-vm --out "$BATS_TMPDIR/evidence/fixture-watch-001" --metadata "$BATS_TMPDIR/metadata.json" --run-id fixture-watch-001 --ready-file "$BATS_TMPDIR/evidence/fixture-watch-001/ready" --interval 5 --miss 2 >"$BATS_TMPDIR/watcher.out" 2>&1 &
-  pid=$!
-  sleep 1; [ ! -e "$BATS_TMPDIR/evidence/fixture-watch-001/ready" ]
-  for _ in {1..10}; do [[ -e "$BATS_TMPDIR/evidence/fixture-watch-001/ready" ]] && break; sleep 1; done
-  [ -e "$BATS_TMPDIR/evidence/fixture-watch-001/ready" ]
-  kill -TERM "$pid"; result=0; wait "$pid" || result=$?
-  [ "$result" -eq 143 ]
-  ! kill -0 "$pid" 2>/dev/null
-}
-
-@test 'watcher help preserves an unrelated file.0x sentinel in TMPDIR' {
-  local sentinel="$BATS_TMPDIR/file.0x-unrelated"
-  printf 'keep this unrelated file\n' > "$sentinel"
-
-  run env TMPDIR="$BATS_TMPDIR" bash "$hostDir/watch-crash.sh" --help
-
-  [ "$status" -eq 0 ]
-  [ -f "$sentinel" ]
-  [ "$(<"$sentinel")" = 'keep this unrelated file' ]
-}
-
 @test 'dump parser handles quoted paths and returns semantic failures nonzero' {
   weird="$BATS_TMPDIR/a' [fixture] --dump.dmp"
   "$REAL_PYTHON" -c 'import struct,sys; d=bytearray(96); d[:8]=b"PAGEDU64"; struct.pack_into("<I",d,0x38,10); open(sys.argv[1],"wb").write(d)' "$weird"
@@ -836,9 +692,13 @@ RunWatcher() {
   [ "$status" -ne 0 ]; [ "$(jq -r .ok <<<"$output")" = false ]
 }
 
-@test 'source contracts use bounded file capture' {
-  ! grep -q 'memory-dump .*\/dev\/stdout' "$hostDir/watch-crash.sh"
-  grep -q 'virtctl vnc screenshot' "$hostDir/watch-crash.sh"
-  grep -q 'virtctl memory-dump get' "$hostDir/watch-crash.sh"
-  grep -q 'extract--guest-os--crash-info.sh' "$hostDir/watch-crash.sh"
+@test 'source contracts: bsod-watcher.sh captures evidence to files and hands recovery to the extractor by metadata' {
+  typeset watcher="$hostDir/bsod-watcher.sh"
+  # No capture streams through stdout: the screenshot and the memory dump download go to files in the run directory.
+  [ "$(grep -c '/dev/stdout' "$watcher" || true)" -eq 0 ]
+  grep -qE 'virtctl vnc screenshot .* --file=' "$watcher"
+  grep -qE 'virtctl memory-dump get .* --claim-name=' "$watcher"
+  grep -qE 'virtctl vmexport download .* --output ' "$watcher"
+  # The offline extractor gets only the preflight metadata.
+  grep -qxF '    "${recoveryBin}" --metadata "${metadataFile}" >>"${pipelineLog}" 2>&1 || Fatal' "$watcher"
 }

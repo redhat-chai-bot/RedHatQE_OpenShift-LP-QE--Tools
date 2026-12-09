@@ -133,7 +133,7 @@ function ParseArgs () {
           (--disk-target) cfgArr[diskTarget]="${2:?}"; shift 2;;
           (--intentional) cfgArr[summaryMode]='intentional-rhov'; shift;;
           (--no-restart)
-            # Deprecated: still accepted for callers written for watch-crash.sh, where it suppressed the restart. The VM is never restarted.
+            # Deprecated no-op, still accepted for older callers that pass it. The VM is never restarted.
             echo 'bsod-watcher: WARN: --no-restart is deprecated and has no effect; the watcher never restarts the VM' >&2
             shift;;
           (-h|--help)

@@ -2,7 +2,7 @@
 # Fail-closed RHOV preflight validation before crash injection and watcher arming.
 # Verifies: local inputs and helpers, evidence storage, cluster permissions, VM/VMI state, storage
 # configuration, recovery-image capability and the guest's crash settings.
-# Produces the metadata JSON consumed by bsod-watcher.sh, watch-crash.sh and extract--guest-os--crash-info.sh.
+# Produces the metadata JSON consumed by bsod-watcher.sh and extract--guest-os--crash-info.sh.
 # Side effects, only after the args, tools, config and local-inputs phases pass: the run output
 # directory is created when missing (only after its placement is validated) and set to mode 0700, and
 # a durability probe file is written and removed in it; missing evidence and memory-dump PVCs are
@@ -172,9 +172,10 @@ for item in ns:namespace vm:VM snapClass:snapshot-class memoryPvc:memory-dump-PV
 
 phase=local-inputs
 [[ -d "${srcDir}" && -r "${srcDir}" && -x "${srcDir}" ]] || Die "host scripts directory not accessible: ${srcDir}"
-# The watchers (bsod-watcher.sh, watch-crash.sh) run these from this directory: the scripts directly and
-# only after a crash, the Python helpers through python3. Checking them here stops a run before arming instead of losing the evidence
-# of a crash it cannot process.
+# bsod-watcher.sh runs the extractor and collect-host-signals.sh from this directory after a crash, and
+# reliability.py through python3; preflight runs guest-agent.py (as bsod-runner.sh does) and reliability.py
+# itself. Checking them here stops a run before arming instead of losing the evidence of a crash it cannot
+# process.
 for item in extract--guest-os--crash-info.sh collect-host-signals.sh; do
     [[ -f "${srcDir}/${item}" && -x "${srcDir}/${item}" ]] || Die "watcher helper is missing or not executable: ${srcDir}/${item}"
 done
@@ -197,7 +198,7 @@ done
 phase=evidence-storage
 # evidenceRoot no longer has to be a dedicated, pre-mounted filesystem (no privileged one-time
 # `mount` required): a plain directory is enough, as long as it has enough free space. Preflight only
-# checks it and never creates it: the callers (bsod-runner.sh, bsod-watcher.sh, watch-crash.sh) create the
+# checks it and never creates it: the callers (bsod-runner.sh, bsod-watcher.sh) create the
 # run directory inside it before invoking preflight. `findmnt -T` (the mount that contains any path)
 # replaces `-M` (exact mount point only), so the filesystem type and free space of whatever backs the
 # path are still known without requiring evidenceRoot itself to be that mount's exact target.
@@ -278,7 +279,7 @@ typeset snapshotDriver=''; snapshotDriver="$(oc --request-timeout=30s get volume
 oc --request-timeout=30s api-resources --api-group snapshot.storage.k8s.io -o name | grep -x volumesnapshots.snapshot.storage.k8s.io 1> /dev/null || Die 'VolumeSnapshot API v1 is unavailable'
 
 phase=rbac
-# bsod-watcher.sh and watch-crash.sh download the memory dump with `virtctl vmexport download --port-forward -n <namespace>`, which
+# bsod-watcher.sh downloads the memory dump with `virtctl vmexport download --port-forward -n <namespace>`, which
 # opens a port-forward through the portforward subresource of the export server Pod in that namespace. `auth can-i`
 # reads a slash as TYPE/NAME (pods/portforward would mean a Pod named portforward), so the subresource is passed with
 # --subresource.
@@ -316,7 +317,7 @@ Cleanup
 
 phase=guest
 # guest-agent.py identifies its target from these variables (BSOD_DET__NAMESPACE is required when the
-# VM name is set); watch-crash.sh exports the same four.
+# VM name is set); bsod-runner.sh exports the launcher Pod and domain the same way for its guest commands.
 export BSOD_DET__NAMESPACE="${cfgArr[ns]}" BSOD_DET__VM__NAME="${cfgArr[vm]}" BSOD_DET__POD__NAME="${metaArr[launcherPod]}" BSOD_DET__DOMAIN__NAME="${metaArr[domain]}"
 # The QEMU guest agent is installed and checked when the golden image is built (configure--OS.ps1
 # -task 0x02 installs it and verifies the QEMU-GA service). There is no bootstrap: installing the
@@ -353,7 +354,7 @@ typeset inventory=''; inventory="$(RunTimed 60 "${guestAgentArr[@]}" exec powers
 inventory="$(jq -cse 'select(length == 1) | .[0] | if . == null then [] else . end | select(type == "array" and all(.[]; (.path|type)=="string" and (.size|type)=="number" and (.mtime|type)=="number"))' <<<"${inventory}")" || Die 'guest dump inventory is invalid'
 
 phase=metadata
-# Schema version 2: defines all fields expected by bsod-watcher.sh, watch-crash.sh and extract--guest-os--crash-info.sh.
+# Schema version 2: defines all fields expected by bsod-watcher.sh and extract--guest-os--crash-info.sh.
 # String fields come from metaArr through $ARGS.named; jq refuses to write a document with a missing top-level field.
 metaArr+=([runId]="${cfgArr[runId]}" [outputDir]="${cfgArr[outDir]}" [namespace]="${cfgArr[ns]}" [vm]="${cfgArr[vm]}"
     [memoryDumpPvc]="${cfgArr[memoryPvc]}" [snapshotClass]="${cfgArr[snapClass]}" [recoveryImage]="${cfgArr[recoveryImage]}"

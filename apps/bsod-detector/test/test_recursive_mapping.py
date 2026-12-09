@@ -237,12 +237,7 @@ class RecursiveMappingTests(unittest.TestCase):
                                   'mock blocking delete failed', result.stderr)
 
     def test_Recover_DispatchesActualExtractor(self):
-        watcher = (fixtures.hostDir / 'watch-crash.sh').read_text()
-        runTimed = re.search(r'^function RunTimed \(\) \{.*\}$', watcher, re.MULTILINE).group()
-        recover = re.search(r'^function Recover \(\) \{\n.*?^\}', watcher, re.MULTILINE | re.DOTALL).group()
-        command = ('set -euxo pipefail; shopt -s inherit_errexit\n'
-                   'typeset scriptDir="${1}" metadataFile="${2}" pipelineLog="${3}"\n'
-                   + runTimed + '\n' + recover + '\nRecover\n')
+        command = fixtures.WatcherDispatchCommand(fixtures.hostDir)
         self.meta.write_text(json.dumps(self.metadata))
         result = subprocess.run(['bash', '-c', command, '', str(fixtures.hostDir),
                                  str(self.meta), str(self.root / 'watcher.log')],

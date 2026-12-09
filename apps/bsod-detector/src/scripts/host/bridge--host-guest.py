@@ -31,8 +31,8 @@ TARGET
         Kubernetes (DNS-1123) name; nothing is discovered or looked up. The
         libvirt domain is always '<ns>_<vm>'.
     BSOD_DET__NAMESPACE
-        Accepted in place of BSOD_DET__NS (preflight-rhov.sh and
-        watch-crash.sh export this name); if both are set they must match.
+        Accepted in place of BSOD_DET__NS (preflight-rhov.sh exports this
+        name and bsod-runner.sh reads it); if both are set they must match.
     BSOD_DET__DOMAIN__NAME
         Optional; if set and non-empty it must equal '<ns>_<vm>'.
     A missing, empty, malformed or inconsistent setting is reported as one
@@ -41,8 +41,8 @@ TARGET
 
 CALLERS
     bsod-watcher.sh runs this file for its arming and watch pings.
-    preflight-rhov.sh and watch-crash.sh run guest-agent.py by default and
-    this file instead when BSOD_DET__GUEST_AGENT__BIN names it.
+    preflight-rhov.sh runs guest-agent.py by default and this file instead
+    when BSOD_DET__GUEST_AGENT__BIN names it.
     guest-agent.py stays next to this file: preflight-rhov.sh requires it
     in its helper check, and bsod-pipeline/bsod-runner.sh runs it for its
     intentional-mode guest commands. The runner reads

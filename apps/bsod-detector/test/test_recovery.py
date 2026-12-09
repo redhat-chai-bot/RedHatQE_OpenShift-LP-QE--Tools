@@ -18,6 +18,28 @@ hostDir = Path(__file__).resolve().parents[1] / 'src/scripts/host'
 recovery = hostDir / 'extract--guest-os--crash-info.sh'
 dfltImg = 'quay.io/kubevirt/libguestfs-tools:20261112_5c3989e66e'
 
+
+def WatcherDispatchCommand(watcherDir=hostDir):
+    '''
+    Return a bash script that runs the extractor exactly as bsod-watcher.sh StopVMAndRecover does, with both lines
+    taken verbatim from the shipped watcher. The script reads scriptDir, metadataFile and pipelineLog from $1-$3.
+    '''
+    watcher = (watcherDir / 'bsod-watcher.sh').read_text()
+    lines = {
+        'recoveryBin': r'^ *typeset recoveryBin="(\$\{scriptDir\}/extract--guest-os--crash-info\.sh)"$',
+        'dispatch': r'^ *("\$\{recoveryBin\}" --metadata "\$\{metadataFile\}" >>"\$\{pipelineLog\}" 2>&1) \|\| Fatal$',
+    }
+    found = {}
+    for (name, pattern) in lines.items():
+        matches = re.findall(pattern, watcher, re.MULTILINE)
+        if len(matches) != 1:
+            raise AssertionError(f'bsod-watcher.sh: expected one {name} line of its extractor call, found {len(matches)}')
+        found[name] = matches[0]
+    recoveryBin, dispatch = found['recoveryBin'], found['dispatch']
+    return ('set -euxo pipefail; shopt -s inherit_errexit\n'
+            'typeset scriptDir="${1}" metadataFile="${2}" pipelineLog="${3}"\n'
+            f'typeset recoveryBin="{recoveryBin}"\n' + dispatch + '\n')
+
 mockOC = r'''
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
@@ -906,30 +928,19 @@ class RecoveryTests(unittest.TestCase):
     def test_Recover_UsesMetadataOnly(self):
         self.env.pop('BSOD_DET__GUEST_FS__CTR_IMG', None)
         self.env['BSOD_DET__GUESTFS__NTFS_IMAGE'] = 'registry.test/legacy:ignored'
-        watcher = (hostDir / 'watch-crash.sh').read_text()
-        runTimed = re.search(r'^function RunTimed \(\) \{.*\}$', watcher, re.MULTILINE).group()
-        recover = re.search(r'^function Recover \(\) \{\n.*?^\}', watcher, re.MULTILINE | re.DOTALL).group()
+        command = WatcherDispatchCommand()
         self.meta.write_text(json.dumps(self.metadata))
-        command = ('set -euxo pipefail; shopt -s inherit_errexit\n'
-                   'typeset scriptDir="${1}" metadataFile="${2}" pipelineLog="${3}"\n'
-                   + runTimed + '\n' + recover + '\nRecover\n')
         result = subprocess.run(['bash', '-c', command, 'watcher-fixture', str(hostDir),
                                  str(self.meta), str(self.root / 'pipeline.log')],
                                 cwd=self.root, env=self.env, text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr + (self.root / 'pipeline.log').read_text())
         self.assertTrue(json.loads((self.out / 'extraction-summary.json').read_text())['ok'])
-        self.assertNotIn('--out', recover)
         argv, = self.VirtctlArgv()
         self.assertEqual(argv[argv.index('--image') + 1], dfltImg)
         self.AssertDeleted()
 
     def test_Recover_ReportsTransientCleanupFailure(self):
-        watcher = (hostDir / 'watch-crash.sh').read_text()
-        runTimed = re.search(r'^function RunTimed \(\) \{.*\}$', watcher, re.MULTILINE).group()
-        recover = re.search(r'^function Recover \(\) \{\n.*?^\}', watcher, re.MULTILINE | re.DOTALL).group()
-        command = ('set -euxo pipefail; shopt -s inherit_errexit\n'
-                   'typeset scriptDir="${1}" metadataFile="${2}" pipelineLog="${3}"\n'
-                   + runTimed + '\n' + recover + '\nRecover\n')
+        command = WatcherDispatchCommand()
         for scenario, expected in (('transient-delete', 25), ('transient-wait', 28)):
             with self.subTest(scenario=scenario):
                 case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
@@ -1464,13 +1475,8 @@ class ArchiveRecoveryTests(unittest.TestCase):
         self.assertFalse(any(call[0] == 'exec' and 'bash' in call for call in self.Calls()))
 
     def test_Recover_ReturnsArchiveWithoutSummaryValidation(self):
-        watcher = (hostDir / 'watch-crash.sh').read_text()
-        runTimed = re.search(r'^function RunTimed \(\) \{.*\}$', watcher, re.MULTILINE).group()
-        recover = re.search(r'^function Recover \(\) \{\n.*?^\}', watcher, re.MULTILINE | re.DOTALL).group()
+        command = WatcherDispatchCommand()
         self.meta.write_text(json.dumps(self.metadata))
-        command = ('set -euxo pipefail; shopt -s inherit_errexit\n'
-                   'typeset scriptDir="${1}" metadataFile="${2}" pipelineLog="${3}"\n'
-                   + runTimed + '\n' + recover + '\nRecover\n')
         result = subprocess.run(['bash', '-c', command, 'watcher-fixture', str(hostDir),
                                  str(self.meta), str(self.root / 'pipeline.log')],
                                 cwd=self.root, env=self.env, text=True, capture_output=True, timeout=10)
@@ -1478,9 +1484,8 @@ class ArchiveRecoveryTests(unittest.TestCase):
         self.assertEqual(len(self.ArchiveContents()), 2)
 
     def test_ExtractorAndRecover_EarlyVmFailuresSkipHelper(self):
-        watcher = (hostDir / 'watch-crash.sh').read_text()
-        runTimed = re.search(r'^function RunTimed \(\) \{.*\}$', watcher, re.MULTILINE).group()
-        recover = re.search(r'^function Recover \(\) \{\n.*?^\}', watcher, re.MULTILINE | re.DOTALL).group()
+        dispatch = WatcherDispatchCommand()
+        # Each early VM failure, through the extractor itself and through the call bsod-watcher.sh makes.
         for consumer in ('executable', 'watcher'):
             for scenario in ('vm-status-Running', 'api-error'):
                 with self.subTest(consumer=consumer, scenario=scenario):
@@ -1492,9 +1497,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
                     if consumer == 'executable':
                         command = [str(recovery), '--metadata', str(case.meta)]
                     else:
-                        body = ('set -euxo pipefail; shopt -s inherit_errexit\n'
-                                'typeset scriptDir="${1}" metadataFile="${2}" pipelineLog="${3}"\n'
-                                + runTimed + '\n' + recover + '\nRecover\n')
+                        body = dispatch
                         command = ['bash', '-c', body, 'watcher-fixture', str(hostDir),
                                    str(case.meta), str(case.root / 'pipeline.log')]
                     result = subprocess.run(command, cwd=case.root, env=env,
