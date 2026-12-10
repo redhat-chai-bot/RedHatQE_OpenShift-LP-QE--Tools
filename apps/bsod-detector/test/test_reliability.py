@@ -187,48 +187,49 @@ class ReliabilityTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertEqual(json.loads(result.stdout)['format'], 'tar.gz[elf]')
 
-    def test_summary_modes_and_semantic_stage_results(self):
+    def test_summary_verifies_a_present_manifest_without_interpreting_stage_results(self):
         with tempfile.TemporaryDirectory() as temporary:
             out = Path(temporary)
             (out / 'MEMORY.DMP').write_bytes(Pagedu64Bytes())
             (out / 'vm-memory.elf').write_bytes(ElfBytes())
             (out / 'System.evtx').write_bytes(EvtxBytes())
             (out / 'recovery.log').write_text('fixture\n', encoding='utf-8')
-            (out / 'events.json').write_text('{"ok":true}\n', encoding='utf-8')
-            artifactNames = ('MEMORY.DMP', 'vm-memory.elf', 'System.evtx', 'events.json')
+            (out / 'recovery-metadata.json').write_text('{"runId":"fixture-run"}\n', encoding='utf-8')
+            artifactNames = ['MEMORY.DMP', 'vm-memory.elf', 'System.evtx', 'recovery-metadata.json']
 
             def WriteManifest():
                 rows = [f'{hashlib.sha256((out / name).read_bytes()).hexdigest()}  {name}\n' for name in artifactNames]
                 (out / 'checksums.sha256').write_text(''.join(rows), encoding='utf-8')
 
+            def Summarize():
+                return RunHelper(
+                    'write-summary', '--out', str(out), '--stage-errors', str(errors),
+                    '--mode', 'rhov-snapshot-recovery', '--vm', 'fixture-vm', '--namespace', 'fixture-ns',
+                    '--run-id', 'fixture-run',
+                )
+
             WriteManifest()
             errors = out / 'stage-errors.jsonl'
             errors.write_text('', encoding='utf-8')
-            result = RunHelper(
-                'write-summary', '--out', str(out), '--stage-errors', str(errors),
-                '--mode', 'rhov-snapshot-recovery', '--vm', 'fixture-vm', '--namespace', 'fixture-ns', '--run-id', 'fixture-run',
-            )
+            result = Summarize()
             self.assertEqual(result.returncode, 0, result.stdout)
             summary = json.loads((out / 'evidence-summary.json').read_text(encoding='utf-8'))
             self.assertTrue(summary['ok'])
             self.assertNotIn('screenshot', summary['missingRequiredArtifactTypes'])
-            (out / 'events.json').write_text('{"ok":true,"extra":1}\n', encoding='utf-8')
-            tampered = RunHelper(
-                'write-summary', '--out', str(out), '--stage-errors', str(errors),
-                '--mode', 'rhov-snapshot-recovery', '--vm', 'fixture-vm', '--namespace', 'fixture-ns',
-            )
+            # A present manifest is still verified.
+            (out / 'recovery-metadata.json').write_text('{"runId":"fixture-run","extra":1}\n', encoding='utf-8')
+            tampered = Summarize()
             self.assertNotEqual(tampered.returncode, 0)
             self.assertIn('manifest-hash-mismatch', tampered.stdout)
+            # A stale events.json reporting failure is an ordinary JSON artifact, not a failed stage.
             (out / 'events.json').write_text('{"ok":false}\n', encoding='utf-8')
+            artifactNames.append('events.json')
             WriteManifest()
-            failed = RunHelper(
-                'write-summary', '--out', str(out), '--stage-errors', str(errors),
-                '--mode', 'rhov-snapshot-recovery', '--vm', 'fixture-vm', '--namespace', 'fixture-ns',
-            )
-            self.assertNotEqual(failed.returncode, 0)
-            self.assertIn('stage-result-reports-failure', failed.stdout)
+            stale = Summarize()
+            self.assertEqual(stale.returncode, 0, stale.stdout)
+            self.assertNotIn('stage-result-reports-failure', stale.stdout)
 
-    def test_summary_requires_named_stage_results_not_arbitrary_json(self):
+    def test_summary_requires_no_stage_result_file(self):
         with tempfile.TemporaryDirectory() as temporary:
             out = Path(temporary)
             (out / 'MEMORY.DMP').write_bytes(Pagedu64Bytes())
@@ -242,11 +243,13 @@ class ReliabilityTests(unittest.TestCase):
                 'write-summary', '--out', str(out), '--stage-errors', str(errors),
                 '--mode', 'rhov-snapshot-recovery', '--vm', 'fixture', '--namespace', 'fixture',
             )
+            # The malformed manifest still fails the summary, but no stage result (events.json or the obsolete
+            # dump-header result) is listed as missing.
             self.assertNotEqual(result.returncode, 0)
             body = json.loads(result.stdout)
-            # Only events.json is a required stage result; the obsolete dump-header result is not.
-            self.assertEqual(['json:events.json'], [item for item in body['missingRequiredArtifactTypes']
-                                                     if item.startswith('json:')])
+            self.assertEqual([], [item for item in body['missingRequiredArtifactTypes'] if item.startswith('json:')])
+            self.assertEqual([{'stage': 'checksum', 'error': 'malformed manifest entry at line 1'}],
+                             body['stageErrors'])
 
     def test_disk_target_maps_to_exact_vmi_pvc(self):
         vmi = {

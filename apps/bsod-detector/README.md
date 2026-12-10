@@ -9,13 +9,13 @@ component pull requests into one change against `feat/add-bsod-detector`:
 
 | Pull request | Included |
 |---|---|
-| #65 | `src/scripts/host/bridge--host-guest.py`, the guest-agent bridge that `bsod-watcher.sh` uses and through which preflight sends every guest call, including the crash-settings validation. The former `guest-agent.py` helper is removed (see **Passive only** below). |
+| #65 | `src/scripts/host/bridge--host-guest.py`, the guest-agent bridge that `bsod-watcher.sh` uses and through which preflight sends every guest call, including the crash-settings validation. |
 | #63 | `src/scripts/host/bsod-watcher.sh`, the passive crash watcher. |
 | #64 | `src/scripts/bsod-pipeline/bsod-runner.sh`, the pipeline entry point; the former crash-injector directory is removed. |
 | #57 | `src/data/crash-control.json`: `DedicatedDumpFile` must be absent; the page file is a `C:` entry of at least RAM + 257 MB. |
 | #8 | `src/scripts/guest/validate-crash-settings.ps1`, a read-only crash-settings check that replaces `configure-dumps.ps1`. |
 | #39 | `src/scripts/host/preflight-rhov.sh`: runs that check, accepts a plain evidence directory with a free-space floor, checks the `pods/portforward` permission and keeps the digest-pinned recovery image. It installs nothing on the guest: an unresponsive QEMU guest agent now stops the run instead of being installed. |
-| #38 | `src/scripts/host/reliability.py`: simplified artifact validators (PNG screenshots, PAGEDU64 dumps of at least 0x2000 bytes, KubeVirt ELF memory archives). The commands the scripts use are unchanged; the unused `progress-sequence` is removed, and no summary mode requires `parse-dump-header.json` any longer. |
+| #38 | `src/scripts/host/reliability.py`: simplified artifact validators (PNG screenshots, PAGEDU64 dumps of at least 0x2000 bytes, KubeVirt ELF memory archives). The commands the scripts use are unchanged; the unused `progress-sequence` is removed. The evidence summary requires only what a run produces (`natural-rhov`: screenshot, memory, log, json): no loose EVTX file, checksum manifest or stage result such as `events.json` or `parse-dump-header.json`. |
 | #36 | `src/scripts/host/collect-host-signals.sh`: simplified host-signal parser with the same options. |
 
 The legacy standalone watcher is removed: `bsod-watcher.sh` is the only watcher, and the tests that covered the old one
@@ -24,12 +24,11 @@ now cover `bsod-watcher.sh` or were dropped where they asserted only legacy beha
 **Narrowed scope:** only the read-only validation and preflight parts of #8 and #39 are included. Their option to
 download and stage a crash utility on the guest is left out, and nothing in this tool downloads, installs or stages one.
 
-**Passive only:** the intentional crash mode is retired. `bsod-runner.sh` only watches for a crash that happens on its
-own (`--mode watch` is optional and nothing is prompted for); it refuses `--mode intentional`, positional arguments and
-the former `BSOD_DET__CONFIRM_TARGET` and `BSOD_DET__GUEST_AGENT__BIN` settings before any check or call.
-`guest-agent.py` is removed, `preflight-rhov.sh` refuses `--require-trigger` and `BSOD_DET__GUEST_AGENT__BIN` and keeps
-its passive read-only guest checks through the bridge, `bsod-watcher.sh` refuses `--intentional`, and
-`reliability.py write-summary` refuses the former `intentional-rhov` mode like any unknown mode.
+**Passive only:** `bsod-runner.sh` only watches for a crash that happens on its own (`--mode watch` is optional and
+nothing is prompted for). Any other mode, positional arguments and the unsupported `BSOD_DET__CONFIRM_TARGET` and
+`BSOD_DET__GUEST_AGENT__BIN` settings are refused before any check or call. `preflight-rhov.sh` makes every guest call
+through the bridge with fixed read-only checks and refuses unknown options and `BSOD_DET__GUEST_AGENT__BIN`,
+`bsod-watcher.sh` refuses unknown options, and `reliability.py write-summary` refuses unknown modes.
 
 **Offline tests** (mocks and inert fixtures only; no cluster, VM or guest is contacted), from the repository root:
 `bash apps/bsod-detector/test/run-tests.sh` runs the Python unit tests and then every Bats suite, including
@@ -106,13 +105,7 @@ End          → stage-errors.jsonl, evidence-summary.json, watcher.log
 
 ## Evidence Artifacts Deep Dive
 
-This section explains what each artifact contains and how to use it, with examples from a real pipeline run: `/mnt/persistent-bsod-evidence/20261013T070250Z-intentional-837674-22539`
-
-> **Historical samples.** That run used the since-retired intentional crash mode, so its run ID, evidence path and
-> summary mode (`intentional-rhov`) differ from a current run: a run ID now has the form
-> `<UTC timestamp>-watch-<pid>-<random>`, the default evidence directory is `${HOME}/bsod-evidence/`, and
-> `evidence-summary.json` reports `natural-rhov`, which also requires EVTX files, `checksums.sha256` and a passing
-> `events.json` result.
+This section explains what each artifact contains and how to use it, with illustrative examples from one run directory: `${HOME}/bsod-evidence/20261013T070250Z-watch-837674-22539`
 
 ### Pre-Crash Configuration
 
@@ -122,7 +115,7 @@ This section explains what each artifact contains and how to use it, with exampl
 **Example fields**:
 ```json
 {
-  "runId": "20261013T070250Z-intentional-837674-22539",
+  "runId": "20261013T070250Z-watch-837674-22539",
   "namespace": "windows-bsod",
   "vm": "win2022-vm-hjoshi1",
   "launcherPod": "virt-launcher-win2022-vm-hjoshi1-vtfdn",
@@ -181,7 +174,7 @@ SHA256:  077051eba4d8a9f9d6ed8059dadd38e875c2ca2d151472bd701bbe0d82b8fd89
 ```bash
 tar -tzf vm-memory.elf.tar.gz
   # Output example:
-  # 20261013T070250Z-intentional-837674-22539/memory.dump
+  # 20261013T070250Z-watch-837674-22539/memory.dump
   # (ELF core file containing full 16GB physical RAM)
 ```
 
@@ -353,9 +346,9 @@ earlier versions may contain a stub bug-check result of that name; the extractor
 inventories and checksums it like any other JSON file without reading its `ok` field.
 
 #### `events.json` (legacy)
-**Not generated by the current extractor.** Runs from earlier versions may contain a stub `events.json`; the extractor
-leaves it untouched. Validator adaptation is deferred: the separate watcher summary (default `natural-rhov` mode)
-still lists `events.json` as a required result and accepts it only when its `ok` field is `true`.
+**Not generated by the current extractor, and no longer required or interpreted by the evidence summary.** Runs from
+earlier versions may contain a stub `events.json`; the extractor leaves it untouched, and the summary inventories and
+checksums it like any other JSON file without reading its `ok` field.
 
 **Purpose**: No EVTX parser ships with the tool; open extracted `.evtx` files in Windows Event Viewer.
 
@@ -364,7 +357,7 @@ still lists `events.json` as a required result and accepts it only when its `ok`
 ### Metadata and Validation
 
 #### `checksums.sha256` (915 B)
-**Not generated by the current extractor.** Existing manifests are left untouched; the example below applies only to separately obtained manifests, which may be stale after a rerun.
+**Not generated by the current extractor, and not required by the evidence summary**, which verifies a manifest only when one is present. Existing manifests are left untouched; the example below applies only to separately obtained manifests, which may be stale after a rerun.
 **What it contains**: SHA-256 manifest of all evidence files for integrity verification.
 
 **Example**:
@@ -447,14 +440,14 @@ The former `extraction.log` is no longer produced. Extraction now inherits stdou
 #### `evidence-summary.json` (3.2 KB)
 **What it contains**: Final pipeline verdict and complete artifact inventory.
 
-**Example** (historical sample, see the note at the start of this section; a current run reports `natural-rhov`):
+**Example**:
 ```json
 {
   "ok": true,
-  "runId": "20261013T070250Z-intentional-837674-22539",
+  "runId": "20261013T070250Z-watch-837674-22539",
   "vm": "win2022-vm-hjoshi1",
   "namespace": "windows-bsod",
-  "mode": "intentional-rhov",
+  "mode": "natural-rhov",
   "artifacts": [
     { "type": "screenshot", "path": "bsod-screenshot.png", "size": 37842, "valid": true },
     { "type": "memory", "path": "vm-memory.elf.tar.gz", "size": 824374006, "valid": true },
@@ -774,7 +767,7 @@ tail -30 $run/watcher.log
 ```
 bsod-pipeline/bsod-runner.sh [--mode watch]
   │
-  ├── Arguments, retired settings, names, explicit image digest and evidence mount checked before any cluster call
+  ├── Arguments, unsupported settings, names, explicit image digest and evidence mount checked before any cluster call
   ├── Default recovery image: quay.io/konveyor/oadp-vmfr-access:latest resolved once to its digest (skopeo); no fallback
   ├── preflight-rhov.sh
   │               ├── Auto-create memory-dump PVC if missing

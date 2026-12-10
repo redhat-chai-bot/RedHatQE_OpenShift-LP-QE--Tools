@@ -9,8 +9,8 @@ Usage:
     bsod-runner.sh [--mode watch]
 
 Where:
-    --mode watch  Optional: watching passively is the only behaviour, so nothing is prompted for. Any other mode,
-                  including the retired intentional mode, and any other argument are refused before any check or call.
+    --mode watch  Optional: watching passively is the only behaviour, so nothing is prompted for. Any other mode and
+                  any other argument are refused before any check or call.
 
 Environment:
     BSOD_DET__NAMESPACE, BSOD_DET__VM__NAME  Target VM (required, Kubernetes DNS labels).
@@ -27,8 +27,7 @@ Environment:
     BSOD_DET__READY__TIMEOUT (300), BSOD_DET__PREFLIGHT__TIMEOUT (1800),
     BSOD_DET__RECOVERY__RESOLVE_TIMEOUT (60)  Optional overrides.
     BSOD_DET__CONFIRM_TARGET, BSOD_DET__GUEST_AGENT__BIN
-                                             Settings of the retired intentional mode: a non-empty value is refused
-                                             before any check or call.
+                                             Not supported: a non-empty value is refused before any check or call.
     The watcher's other settings still apply. See README.md next to this script.
 useMsg-EOF
 set -euxo pipefail; shopt -s inherit_errexit
@@ -37,7 +36,7 @@ umask 077
 typeset scrDir=''; scrDir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 typeset scrName="${BASH_SOURCE[0]##*/}"; scrName="${scrName%.sh}"
 typeset hostDir="${scrDir}/../host"
-typeset preflightPid='' watcherPid='' retiredName=''
+typeset preflightPid='' watcherPid='' unsupportedName=''
 typeset -i es=0
 typeset vm="${BSOD_DET__VM__NAME:-}" ns="${BSOD_DET__NAMESPACE:-}"
 typeset armedTimeout="${BSOD_DET__ARMED__TIMEOUT:-}"
@@ -81,15 +80,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # Watching passively is the only behaviour: --mode is optional and nothing is prompted for or read from stdin. Every
-# value is checked as it is parsed, so a retired or unknown mode is refused even next to `--mode watch`.
+# value is checked as it is parsed, so an unknown mode is refused even next to `--mode watch`.
 while (($#)); do
     case "${1}" in
       (--mode)
         (($# >= 2)) || Usage '--mode needs a value'
         case "${2}" in
-          (watch)       ;;
-          (intentional) Usage 'intentional crash mode was retired: this script only watches passively (--mode watch)';;
-          (*)           Usage "unsupported mode '${2}' (supported: watch)";;
+          (watch) ;;
+          (*)     Usage "unsupported mode '${2}' (supported: watch)";;
         esac
         shift 2
         ;;
@@ -98,10 +96,10 @@ while (($#)); do
       (*)           Usage "unexpected argument: ${1} (this script takes no positional arguments)";;
     esac
 done
-# Settings of the retired intentional mode are refused rather than ignored, before any check, lookup or call.
-for retiredName in BSOD_DET__CONFIRM_TARGET BSOD_DET__GUEST_AGENT__BIN; do
-    [ -z "${!retiredName:-}" ] ||
-        Die "${retiredName} belongs to the retired intentional mode and is no longer read; unset it"
+# Settings this script does not support are refused rather than ignored, before any check, lookup or call.
+for unsupportedName in BSOD_DET__CONFIRM_TARGET BSOD_DET__GUEST_AGENT__BIN; do
+    [ -z "${!unsupportedName:-}" ] ||
+        Die "${unsupportedName} is not supported by this script; unset it"
 done
 
 # Without BSOD_DET__EVIDENCE__DIR the run uses a directory in the operator's home, which it may create (below, just

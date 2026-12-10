@@ -25,7 +25,7 @@ These scripts manage the full BSOD detection and artifact extraction pipeline or
 
 ### Pipeline entry point: `../bsod-pipeline/bsod-runner.sh`
 
-The entry point for one passive evidence run against a disposable test VM; the intentional crash mode is retired. Its
+The entry point for one passive evidence run against a disposable test VM. Its
 options, environment variables, effects and troubleshooting are in [`../bsod-pipeline/README.md`](../bsod-pipeline/README.md).
 It runs `preflight-rhov.sh`, then `bsod-watcher.sh` with the preflight metadata and a readiness file, and sends no guest
 command itself.
@@ -78,8 +78,8 @@ preflight-rhov.sh --ns NS --vm VM --out RUN_DIR --metadata FILE --run-id ID \
     --snap-class CLASS --recovery-image IMAGE@sha256:DIGEST --memory-dump-pvc PVC [--disk-target vda]
 ```
 
-`--require-trigger` and a non-empty `BSOD_DET__GUEST_AGENT__BIN`, both from the retired intentional crash mode, are refused in
-the `args` phase, before any tool, cluster or guest call.
+Unknown options and a non-empty `BSOD_DET__GUEST_AGENT__BIN` (not supported) are refused in the `args` phase, before any
+tool, cluster or guest call.
 
 Callers: `../bsod-pipeline/bsod-runner.sh`, and `bsod-watcher.sh` when started without `--metadata`. Each creates `RUN_DIR`
 inside the evidence directory before it calls preflight.
@@ -114,7 +114,7 @@ file must match; a missing file or a name found in more than one directory is fa
 
 | Phase | Checks | Side effects |
 |---|---|---|
-| `args`, `tools`, `config` | Known flags (the retired `--require-trigger` and a non-empty `BSOD_DET__GUEST_AGENT__BIN` are refused); required tools; required values; run ID format; DNS-label names; evidence kind and storage ID; recovery image digest pin; `BSOD_DET__EVIDENCE__MIN_FREE_GIB` format; validator override name | None |
+| `args`, `tools`, `config` | Known flags (unknown ones and a non-empty `BSOD_DET__GUEST_AGENT__BIN` are refused); required tools; required values; run ID format; DNS-label names; evidence kind and storage ID; recovery image digest pin; `BSOD_DET__EVIDENCE__MIN_FREE_GIB` format; validator override name | None |
 | `local-inputs` | Watcher helpers in this directory (see Prerequisites); input discovery (above); `virtctl memory-dump` support | None |
 | `evidence-storage` | Evidence directory exists and is not a symlink. Without the identity marker (below): the filesystem that contains it (`findmnt -T`) is not `overlay`, `tmpfs`, `ramfs` or `rootfs`, is a network filesystem for kind `network`, and has at least the free-space floor available | None |
 | `run-output` | `--out` resolves to a direct child of the evidence directory named after the run ID; checked before it is created. It must then be empty and writable | Creates `RUN_DIR` if missing, sets it to `0700`, writes and removes a durability probe file |
@@ -163,7 +163,7 @@ recorded unchanged in the metadata. Offline extraction selects its own image (`B
 | `BSOD_DET__VALIDATE__CRASH_SETTINGS` | found by name | Guest validator path; the file must be named `validate-crash-settings.ps1` |
 | `BSOD_DET__CONFIGURE__DUMPS` | — | Deprecated alias for `BSOD_DET__VALIDATE__CRASH_SETTINGS` (same name rule) |
 | `BSOD_DET__CRASH_CONTROL__FILE` | found by name | `crash-control.json` path |
-| `BSOD_DET__GUEST_AGENT__BIN` | — | Retired with the intentional crash mode: a non-empty value is refused in the `args` phase |
+| `BSOD_DET__GUEST_AGENT__BIN` | — | Not supported: a non-empty value is refused in the `args` phase |
 
 For `bridge--host-guest.py`, preflight exports `BSOD_DET__NAMESPACE`, `BSOD_DET__VM__NAME`, `BSOD_DET__POD__NAME` and
 `BSOD_DET__DOMAIN__NAME`. Every guest call goes through the bridge: the agent ping, the read-only crash-settings
@@ -245,7 +245,7 @@ upstream's 500s Pending limit).
 - Probe each NTFS partition with readonly `guestfish -ra /dev/vda ... mount-ro ... ls /Windows`; failed probes continue to the next partition. `set-program virt-sh` sets an informative name, not a different executable.
 - Iterate `fileArr` original keys, default empty mappings to the source path, normalize file/directory trailing slashes and anchor each final destination under the helper temporary directory. Recursively `copy-out` to the destination parent inside a subshell retaining `exec -a virt-sh`; then rename the source basename with native `mv -T` when necessary. A failed copy stops that helper Bash before rename and the outer loop continues independently. Each copy starts a separate guestfish session; the parent helper Bash survives the subshell exec to rename and reach its final `true`.
 - Test `/tmp/bsod--guest-files--<epoch>/` inside the helper, then stream helper `tar zc` to runner `guest-fs--crash-info--<partition>.tgz` and stop scanning partitions. The temporary name has no PID suffix. Directory existence does not prove any file copied: all failed copies can leave an empty archive. Tar failure can leave partial archive bytes on the runner; no transactional cleanup is claimed.
-- Archive-only output has no loose EVTX or implicit unpacking. The extractor final validator is commented out, so missing/empty archives can return zero. The separate watcher `natural-rhov` validator still requires loose EVTX and can fail on a valid archive. The extractor no longer generates JSON or checksums.
+- Archive-only output has no loose EVTX or implicit unpacking. The extractor final validator is commented out, so missing/empty archives can return zero. The separate watcher `natural-rhov` summary does not require loose EVTX files, a checksum manifest or a stage result. The extractor no longer generates JSON or checksums.
 - Do not invoke the commented final `reliability.py write-summary` call or write a fresh `extraction-summary.json`
 
 **Output structure**:
@@ -308,11 +308,12 @@ guest-fs--crash-info--<partition>.tgz  (archive members: Windows/System32/winevt
 
 | Mode | Required types |
 |---|---|
-| `natural-rhov` | screenshot, memory, evtx, log, json, checksums |
-| `rhov-snapshot-recovery` | memory, evtx, json, checksums |
+| `natural-rhov` | screenshot, memory, log, json |
+| `rhov-snapshot-recovery` | memory, json |
 
-Any other mode, including the former `intentional-rhov`, is recorded as an `unknown summary mode` stage error and fails the
-summary.
+No stage result file (such as the obsolete `events.json` or `parse-dump-header.json`) is required or interpreted; a
+checksum manifest is verified only when present. Any other mode is recorded as an `unknown summary mode` stage error and
+fails the summary.
 
 **Note**: `dump` is not a required type in these modes. The current extractor does not extract dumps; this policy is not a platform-availability guarantee.
 
@@ -447,11 +448,11 @@ Output, when its stage succeeds: `guest-fs--crash-info--<partition>.tgz`. It may
 
 | Mode | Required artifact types |
 |------|------------------------|
-| `natural-rhov` | screenshot, memory, evtx, log, json, checksums |
-| `rhov-snapshot-recovery` | memory, evtx, json, checksums |
+| `natural-rhov` | screenshot, memory, log, json |
+| `rhov-snapshot-recovery` | memory, json |
 
-Both modes also require a valid `events.json` result (its `ok` field must be `true`); any other mode, including the former
-`intentional-rhov`, fails the summary as unknown. Screenshots must be PNG; dumps are checked as PAGEDU64 only.
+Neither mode requires a loose EVTX file, a checksum manifest or a stage result; any other mode fails the summary as
+unknown. Screenshots must be PNG; dumps must be PAGEDU64 with at least a complete 0x2000-byte header.
 
 #### Commands
 

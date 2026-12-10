@@ -55,4 +55,4 @@ Runs one evidence run against an explicitly disposable test VM. See
 
 | File | Description |
 |---|---|
-| `bsod-runner.sh` | Passive runs only (`--mode watch` optional; the retired intentional mode and its settings are refused): preflight, `bsod-watcher.sh` armed, then current-run summary and Stopped-VM checks. |
+| `bsod-runner.sh` | Passive runs only (`--mode watch` optional; other modes and unsupported settings are refused): preflight, `bsod-watcher.sh` armed, then current-run summary and Stopped-VM checks. |

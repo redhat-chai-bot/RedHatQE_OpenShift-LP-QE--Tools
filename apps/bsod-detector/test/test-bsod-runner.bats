@@ -277,14 +277,14 @@ AssertNoSideEffects() {
   [ -z "$(find "$evidenceRoot" -mindepth 1 ! -name .bsod-storage-identity -print -quit)" ]
 }
 
-@test 'argument validation rejects unknown, retired or ambiguous invocations before any helper or cluster call' {
+@test 'argument validation rejects unknown or ambiguous invocations before any helper or cluster call' {
   MakeStubTree
   typeset -a caseArr=(
     '--mode needs a value::--mode'
     "unsupported mode 'bogus' (supported: watch)::--mode bogus"
-    'intentional crash mode was retired: this script only watches passively (--mode watch)::--mode intentional'
-    'intentional crash mode was retired::--mode intentional 0x01'
-    'intentional crash mode was retired::--mode watch --mode intentional'
+    "unsupported mode 'intentional' (supported: watch)::--mode intentional"
+    "unsupported mode 'intentional'::--mode intentional 0x01"
+    "unsupported mode 'intentional'::--mode watch --mode intentional"
     'unexpected argument: 0x01 (this script takes no positional arguments)::0x01'
     'unexpected argument: 0x01::--mode watch 0x01'
     'unknown option: --force::--force --mode watch'
@@ -310,7 +310,7 @@ AssertNoSideEffects() {
   AssertNoSideEffects
 }
 
-@test 'retired intentional-mode settings are refused before any check or call; empty ones count as unset' {
+@test 'unsupported settings are refused before any check or call; empty ones count as unset' {
   MakeStubTree
   typeset item=''
   # Refused even with --mode watch and an otherwise valid environment.
@@ -319,14 +319,14 @@ AssertNoSideEffects() {
     runEnvArr=("$item")
     RunRunner "$stubRunner" --mode watch
     [ "$status" -eq 1 ]
-    [[ "$output" == *"${item%%=*} belongs to the retired intentional mode and is no longer read; unset it"* ]]
+    [[ "$output" == *"${item%%=*} is not supported by this script; unset it"* ]]
     AssertNoSideEffects
   done
   # Refused before the target is even checked.
   ResetRun
   runEnvArr=(BSOD_DET__CONFIRM_TARGET=fixture-vm BSOD_DET__VM__NAME=)
   RunRunner "$stubRunner"
-  [ "$status" -eq 1 ]; [[ "$output" == *'BSOD_DET__CONFIRM_TARGET belongs to the retired intentional mode'* ]]
+  [ "$status" -eq 1 ]; [[ "$output" == *'BSOD_DET__CONFIRM_TARGET is not supported by this script'* ]]
   AssertNoSideEffects
   # Set but empty: ignored like any other empty setting, and the run watches as usual.
   ResetRun
@@ -338,7 +338,7 @@ AssertNoSideEffects() {
 @test 'without --mode the runner watches passively and reads nothing from piped input' {
   MakeStubTree
   runStdin="$BATS_TMPDIR/answers"
-  printf 'intentional\n0x01\n60\n' > "$runStdin"
+  printf 'unexpected answer\n60\n' > "$runStdin"
   RunRunner "$stubRunner"
   [ "$status" -eq 0 ]
   [[ "$output" != *'Mode ('* ]]
@@ -769,7 +769,7 @@ AssertNoSideEffects() {
 @test 'on a terminal nothing is prompted: a run without --mode or BSOD_DET__ARMED__TIMEOUT watches for 3600 seconds' {
   MakeStubTree
   # Typed text is never read as an answer.
-  RunOnTerminal $'intentional\n' "$stubRunner"
+  RunOnTerminal $'unexpected answer\n' "$stubRunner"
   [ "$status" -eq 0 ]
   [[ "$output" != *'Mode ('* && "$output" != *'Watch timeout in seconds'* ]]
   [[ "$output" == *'watching passively; nothing is injected.'* ]]

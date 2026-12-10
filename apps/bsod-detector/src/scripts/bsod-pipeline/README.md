@@ -15,9 +15,9 @@ The runner only watches: it injects nothing, deletes no dumps and waits for a cr
 patch still apply (see [Effects](#effects)). `--mode watch` is optional and keeps working; nothing is prompted for, on
 a terminal or not, and piped input is never read.
 
-The intentional crash mode is retired. Before any check, lookup or call, the runner refuses `--mode intentional` (and
-any other mode), positional arguments, and a non-empty `BSOD_DET__CONFIRM_TARGET` or `BSOD_DET__GUEST_AGENT__BIN` (an
-empty value counts as unset); such a request never turns into a watch run.
+Before any check, lookup or call, the runner refuses any mode other than `watch`, positional arguments, and a non-empty
+`BSOD_DET__CONFIRM_TARGET` or `BSOD_DET__GUEST_AGENT__BIN`, settings it does not support (an empty value counts as
+unset); such a request never turns into a watch run.
 
 The runner passes its deadline to the watcher as `BSOD_DET__TIMEOUT__ARMED` and refuses a caller's different value of
 that name. Preflight sends every guest call, including the read-only crash-settings validation, through
@@ -58,7 +58,7 @@ run.
   still trace it.
 
 Before it creates the run directory or contacts the cluster or guest, the runner checks its arguments and refuses
-settings of the retired mode, then checks that the namespace, VM, snapshot class and memory-dump PVC names are
+unsupported settings, then checks that the namespace, VM, snapshot class and memory-dump PVC names are
 Kubernetes DNS labels, the evidence volume kind and storage ID, the timeouts, the digest of an explicit recovery image,
 and that the evidence directory exists and is not a symlink (or, for the default, that nothing is there yet); it then
 resolves the default recovery image when no explicit one is set, and only after that creates a missing default.
@@ -117,8 +117,8 @@ The helpers write `recovery-metadata.json` (preflight), `watcher-ready`, `watche
 
 | Exit status or message | Meaning and next step |
 |---|---|
-| 2 with the usage text | An unsupported `--mode` (including the retired `intentional`), a positional argument or an unknown option. Run without arguments or with `--mode watch`. |
-| `belongs to the retired intentional mode and is no longer read` | `BSOD_DET__CONFIRM_TARGET` or `BSOD_DET__GUEST_AGENT__BIN` is set; unset it. Nothing was checked or called. |
+| 2 with the usage text | An unsupported `--mode`, a positional argument or an unknown option. Run without arguments or with `--mode watch`. |
+| `is not supported by this script; unset it` | `BSOD_DET__CONFIRM_TARGET` or `BSOD_DET__GUEST_AGENT__BIN` is set; unset it. Nothing was checked or called. |
 | `must identify the disposable RHOV test VM` | `BSOD_DET__NAMESPACE` or `BSOD_DET__VM__NAME` is unset or not a DNS label. |
 | `must be positive integers` or `must be a positive integer` | Timeouts are whole seconds greater than zero. |
 | `BSOD_DET__TIMEOUT__ARMED (...) differs from the watcher deadline` | Unset `BSOD_DET__TIMEOUT__ARMED`, or give it the same value; the runner's deadline is `BSOD_DET__ARMED__TIMEOUT`. |
@@ -137,7 +137,7 @@ The helpers write `recovery-metadata.json` (preflight), `watcher-ready`, `watche
 ## Tests
 
 [`test/test-bsod-runner.bats`](../../../test/test-bsod-runner.bats) covers argument validation, the refusal of
-retired-mode arguments and settings before any call, the absence of prompts (on a terminal and with piped input),
+unsupported arguments and settings before any call, the absence of prompts (on a terminal and with piped input),
 timeout validation, recovery image resolution (pinned overrides, one default lookup for an unset or empty value,
 failed, slow and malformed answers), the watch run, failure paths, `SIGINT`/`SIGTERM` handling, and contract runs
 against the real `preflight-rhov.sh` and `bsod-watcher.sh`, which reach the guest through the real

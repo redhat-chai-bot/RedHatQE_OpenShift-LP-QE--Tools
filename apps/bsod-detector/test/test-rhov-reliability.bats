@@ -224,7 +224,7 @@ RunPreflight() {
   AssertPassiveGuestCalls
 }
 
-@test 'preflight is passive only: a retired --require-trigger or BSOD_DET__GUEST_AGENT__BIN stops it before any call' {
+@test 'preflight refuses unknown options and an unsupported BSOD_DET__GUEST_AGENT__BIN before any call' {
   export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
   mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks
   # Not created in advance, so a refusal must leave the evidence root untouched.
@@ -232,8 +232,8 @@ RunPreflight() {
   typeset item='' message=''
   # <argument>|<NAME=value>|<error after "preflight-rhov: ERROR: ">
   typeset -a caseArr=(
-    '--require-trigger||[args] --require-trigger was retired with the intentional crash mode'
-    "|BSOD_DET__GUEST_AGENT__BIN=$hostDir/bridge--host-guest.py|[args] BSOD_DET__GUEST_AGENT__BIN was retired"
+    '--require-trigger||[args] unknown argument: --require-trigger'
+    "|BSOD_DET__GUEST_AGENT__BIN=$hostDir/bridge--host-guest.py|[args] BSOD_DET__GUEST_AGENT__BIN is not supported"
     '--bogus||[args] unknown argument: --bogus'
   )
   for item in "${caseArr[@]}"; do
@@ -267,7 +267,7 @@ RunPreflight() {
   [ "$(grep -ciE "$pattern" "$validator" || true)" -eq 0 ]
 }
 
-@test 'source contracts: the retired intentional mode leaves no crash tool, crash command or guest helper' {
+@test 'source contracts: shipped scripts contain no crash tool, crash command or removed guest helper' {
   typeset scrDir="$REPO_ROOT/src/scripts"
   [ ! -e "$hostDir/guest-agent.py" ]
   typeset -a shippedArr=("$scrDir/bsod-pipeline/bsod-runner.sh" "$hostDir/preflight-rhov.sh" "$hostDir/bsod-watcher.sh"

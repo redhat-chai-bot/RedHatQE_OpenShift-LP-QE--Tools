@@ -131,9 +131,6 @@ trap 'exit 143' TERM
 
 while (($#)); do
     case "${1}" in
-      # Retired with the intentional crash mode: refused rather than ignored, before anything else runs.
-      (--require-trigger)
-        Die '--require-trigger was retired with the intentional crash mode; preflight checks passive runs only';;
       (-h|--help)
         echo "usage: ${scrName} --ns NS --vm VM --out RUN_DIR --metadata FILE --run-id ID --evidence-mount MOUNT --evidence-volume-kind pvc|network|csi --evidence-storage-id ID --snap-class CLASS --recovery-image IMAGE@sha256:DIGEST --memory-dump-pvc PVC [--disk-target vda]"
         exit 0
@@ -145,7 +142,7 @@ while (($#)); do
     esac
 done
 [[ -z "${BSOD_DET__GUEST_AGENT__BIN:-}" ]] ||
-    Die 'BSOD_DET__GUEST_AGENT__BIN was retired with the intentional crash mode; guest calls use the bridge; unset it'
+    Die 'BSOD_DET__GUEST_AGENT__BIN is not supported: every guest call uses bridge--host-guest.py; unset it'
 
 phase=tools
 for item in oc virtctl jq python3 sha256sum findmnt timeout realpath sync; do command -v "${item}" 1> /dev/null || Die "required local tool '${item}' is not installed"; done

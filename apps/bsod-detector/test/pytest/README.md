@@ -49,7 +49,7 @@ Arguments after the script name go to pytest:
 | File | Covers |
 |---|---|
 | `test--artifacts.py` | `Classify`, `ArtifactType`, `validate-artifact` output and `Sha256File` on synthetic PNG, dump, ELF, tar.gz, EVTX, JSON and log files |
-| `test--evidence-summary.py` | `write-summary`: required kinds per mode (natural and snapshot recovery; the former intentional mode is refused as unknown), result files, checksum manifest (hashes, coverage, malformed, empty and duplicate lines), stage errors, skipped symlinks |
+| `test--evidence-summary.py` | `write-summary`: required kinds per mode (natural and snapshot recovery; unknown modes are refused), obsolete stage results neither required nor interpreted, checksum manifest (hashes, coverage, malformed, empty and duplicate lines), stage errors, skipped symlinks |
 | `test--decisions.py` | `decision` outcomes and precedence, `AdvanceProgress`, the `progress-step` state file, `ParseDomstats`, and `map-disk` on the shared samples in [`../fixtures/`](../fixtures/) |
 | `test--isolation.py` | The isolation rules below (inert self-tests), and that every fixture is registered |
 

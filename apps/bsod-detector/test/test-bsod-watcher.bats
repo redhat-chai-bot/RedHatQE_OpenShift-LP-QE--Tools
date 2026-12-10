@@ -463,7 +463,7 @@ AssertBridgePing() {
   AssertNoMockCalls
 }
 
-@test 'watcher CLI: an unknown argument, including the retired --intentional, fails with status 1' {
+@test 'watcher CLI: an unknown argument fails with status 1' {
   typeset arg=''
   for arg in --no-such-option --intentional; do
     RunCli bash "${appWatcher}" "${arg}"
