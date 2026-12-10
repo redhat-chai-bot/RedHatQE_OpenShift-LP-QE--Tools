@@ -363,7 +363,6 @@ def Classify(path: Path) -> str | None:
 
 REQUIRED_TYPES = {
     'natural-rhov': {'screenshot', 'memory', 'evtx', 'log', 'json', 'checksums'},
-    'intentional-rhov': {'screenshot', 'memory', 'log', 'json'},
     # dump not required (KVM pagefile / VirtIO Balloon); evtx may live under guestFS_* only
     'rhov-snapshot-recovery': {'memory', 'evtx', 'json', 'checksums'},
     'fixture': {'screenshot', 'memory', 'evtx', 'log'},
@@ -374,7 +373,6 @@ REQUIRED_TYPES = {
 SEMANTIC_RESULTS = {'events.json'}
 REQUIRED_RESULT_FILES = {
     'natural-rhov': SEMANTIC_RESULTS,
-    'intentional-rhov': set(),
     'rhov-snapshot-recovery': SEMANTIC_RESULTS,
 }
 

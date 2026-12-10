@@ -20,7 +20,7 @@ typeset -A cfgArr=(
     [metadata]=''                   # --metadata: metadata already written by preflight-rhov.sh (requires --run-id)
     [runId]=''                      # --run-id; generated when absent and preflight runs here
     [readyFile]=''                  # --ready-file: receives the run ID once armed
-    [summaryMode]='natural-rhov'    # --intentional selects intentional-rhov
+    [summaryMode]='natural-rhov'    # reliability.py write-summary mode of this passive watcher (fixed)
     [interval]=5                    # --interval: seconds between bridge pings and dump progress samples
     [miss]=2                        # --miss: missed pings before the crash decision
     [quiesceWait]=900               # --quiesce-wait: seconds to wait for crash dump writes to quiesce
@@ -131,7 +131,6 @@ function ParseArgs () {
           (--recovery-image) cfgArr[recoveryImage]="${2:?}"; shift 2;;
           (--memory-dump-pvc) cfgArr[memoryPvc]="${2:?}"; shift 2;;
           (--disk-target) cfgArr[diskTarget]="${2:?}"; shift 2;;
-          (--intentional) cfgArr[summaryMode]='intentional-rhov'; shift;;
           (--no-restart)
             # Deprecated no-op, still accepted for older callers that pass it. The VM is never restarted.
             echo 'bsod-watcher: WARN: --no-restart is deprecated and has no effect; the watcher never restarts the VM' >&2

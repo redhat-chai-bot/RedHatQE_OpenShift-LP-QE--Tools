@@ -275,47 +275,7 @@ class ReliabilityTests(unittest.TestCase):
             self.assertNotEqual(wrong.returncode, 0)
 
 
-class GuestAgentExitTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        spec = importlib.util.spec_from_file_location('guest_agent', HOST / 'guest-agent.py')
-        cls.module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.module)
-
-    def test_guest_nonzero_exit_is_propagated(self):
-        with mock.patch.object(self.module, 'guest_exec', return_value={'exitcode': 7, 'stdout': 'out', 'stderr': 'err'}), \
-                mock.patch.object(sys, 'argv', ['guest-agent.py', 'exec', 'fixture.exe']), \
-                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            status = self.module.main()
-        self.assertEqual(status, 7)
-
-    def test_crash_command_immediate_exit_is_propagated(self):
-        launched = {'pid': 42}
-        exited = {'exited': True, 'exitcode': 9, 'err-data': base64.b64encode(b'failed').decode()}
-        with mock.patch.object(self.module, 'agent', side_effect=[launched, exited]), \
-                mock.patch.object(sys, 'argv', ['guest-agent.py', 'exec-crash', 'fixture.exe']), \
-                mock.patch.dict(os.environ, {'BSOD_TRIGGER_CONFIRM_TIMEOUT': '2'}), \
-                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            status = self.module.main()
-        self.assertEqual(status, 9)
-
-    def test_crash_command_confirmed_launch_then_disconnect_succeeds(self):
-        with mock.patch.object(self.module, 'agent', side_effect=[{'pid': 42}, RuntimeError('transport lost')]), \
-                mock.patch.object(sys, 'argv', ['guest-agent.py', 'exec-crash', 'fixture.exe']), \
-                mock.patch.dict(os.environ, {'BSOD_TRIGGER_CONFIRM_TIMEOUT': '2'}), \
-                contextlib.redirect_stdout(io.StringIO()) as stdout:
-            status = self.module.main()
-        self.assertEqual(status, 0)
-        self.assertTrue(json.loads(stdout.getvalue())['disconnected'])
-
-    def test_psfile_companion_contract(self):
-        companions, arguments = self.module._psfile_args(['--companion', 'local.json', r'C:\Windows\Temp\local.json', '--', '-VerifyOnly'])
-        self.assertEqual(companions, [('local.json', r'C:\Windows\Temp\local.json')])
-        self.assertEqual(arguments, ['-VerifyOnly'])
-
-
-# bridge--host-guest.py (run by bsod-watcher.sh and, for every guest call, a passive preflight-rhov.sh; guest-agent.py
-#   stays for its other callers): every test replaces
+# bridge--host-guest.py (run by bsod-watcher.sh and, for every guest call, preflight-rhov.sh): every test replaces
 #   `subprocess.run` with FakeOC and the module clock with FakeClock, so no process, cluster, guest or real sleep is
 #   reachable. The replies and targets below are inline, inert fixtures.
 BRIDGE = HOST / 'bridge--host-guest.py'
@@ -551,7 +511,7 @@ class BridgeTargetTests(BridgeTestCase):
             for partial in (('other-ns',), ('other-ns', 'other-vm'), (None, None, 'virt-launcher-other-vm-fghij')):
                 with self.subTest(partial=partial), self.assertRaisesRegex(self.module.TargetError, 'or none of them'):
                     self.module.GuestAgent(*partial)
-        # No module-level target or discovery state, unlike guest-agent.py.
+        # No module-level target or discovery state.
         for name in ('NS', 'VM', 'POD', 'DOM', '_resolved', 'resolve_target', '_resolve_pod'):
             self.assertFalse(hasattr(self.module, name), name)
 
@@ -567,7 +527,7 @@ class BridgeCLITests(BridgeTestCase):
                 self.assertNotIn('exec-crash', stdout)
 
     def test_UnknownOrUnsupportedCommand_ExitsTwoWithoutTargetOrTransport(self):
-        # exec-crash, get and exec-nowait are guest-agent.py subcommands; this bridge does not provide them.
+        # The bridge has no crash launcher or other extra subcommands: these names are refused like any unknown one.
         for subCmd in ('exec-crash', 'get', 'exec-nowait', 'bogus'):
             with self.subTest(subCmd=subCmd):
                 (status, stdout, stderr, fakeOC, _) = self.RunCLI(subCmd, 'fixture-a', 'fixture-b', environ={})

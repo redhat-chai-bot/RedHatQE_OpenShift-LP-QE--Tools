@@ -9,22 +9,27 @@ component pull requests into one change against `feat/add-bsod-detector`:
 
 | Pull request | Included |
 |---|---|
-| #65 | `src/scripts/host/bridge--host-guest.py`, the guest-agent bridge `bsod-watcher.sh` uses. `guest-agent.py` is kept for preflight's `--require-trigger` runs and the runner's `intentional`-mode guest commands; a passive preflight sends every guest call, including the crash-settings validation, through the bridge. |
+| #65 | `src/scripts/host/bridge--host-guest.py`, the guest-agent bridge that `bsod-watcher.sh` uses and through which preflight sends every guest call, including the crash-settings validation. The former `guest-agent.py` helper is removed (see **Passive only** below). |
 | #63 | `src/scripts/host/bsod-watcher.sh`, the passive crash watcher. |
 | #64 | `src/scripts/bsod-pipeline/bsod-runner.sh`, the pipeline entry point; the former crash-injector directory is removed. |
 | #57 | `src/data/crash-control.json`: `DedicatedDumpFile` must be absent; the page file is a `C:` entry of at least RAM + 257 MB. |
 | #8 | `src/scripts/guest/validate-crash-settings.ps1`, a read-only crash-settings check that replaces `configure-dumps.ps1`. |
 | #39 | `src/scripts/host/preflight-rhov.sh`: runs that check, accepts a plain evidence directory with a free-space floor, checks the `pods/portforward` permission and keeps the digest-pinned recovery image. It installs nothing on the guest: an unresponsive QEMU guest agent now stops the run instead of being installed. |
-| #38 | `src/scripts/host/reliability.py`: simplified artifact validators (PNG screenshots, PAGEDU64 dumps of at least 0x2000 bytes, KubeVirt ELF memory archives). The commands the scripts use are unchanged; the unused `progress-sequence` is removed, and `intentional-rhov` summaries no longer require `parse-dump-header.json`. |
+| #38 | `src/scripts/host/reliability.py`: simplified artifact validators (PNG screenshots, PAGEDU64 dumps of at least 0x2000 bytes, KubeVirt ELF memory archives). The commands the scripts use are unchanged; the unused `progress-sequence` is removed, and no summary mode requires `parse-dump-header.json` any longer. |
 | #36 | `src/scripts/host/collect-host-signals.sh`: simplified host-signal parser with the same options. |
 
 The legacy standalone watcher is removed: `bsod-watcher.sh` is the only watcher, and the tests that covered the old one
 now cover `bsod-watcher.sh` or were dropped where they asserted only legacy behaviour.
 
 **Narrowed scope:** only the read-only validation and preflight parts of #8 and #39 are included. Their option to
-download and stage the crash utility on the guest is left out: preflight with `--require-trigger` still only checks
-that an operator-provisioned binary is already present, and nothing in this tool downloads, installs or stages it.
-Trigger behaviour, its prerequisites and its confirmation gates are unchanged.
+download and stage a crash utility on the guest is left out, and nothing in this tool downloads, installs or stages one.
+
+**Passive only:** the intentional crash mode is retired. `bsod-runner.sh` only watches for a crash that happens on its
+own (`--mode watch` is optional and nothing is prompted for); it refuses `--mode intentional`, positional arguments and
+the former `BSOD_DET__CONFIRM_TARGET` and `BSOD_DET__GUEST_AGENT__BIN` settings before any check or call.
+`guest-agent.py` is removed, `preflight-rhov.sh` refuses `--require-trigger` and `BSOD_DET__GUEST_AGENT__BIN` and keeps
+its passive read-only guest checks through the bridge, `bsod-watcher.sh` refuses `--intentional`, and
+`reliability.py write-summary` refuses the former `intentional-rhov` mode like any unknown mode.
 
 **Offline tests** (mocks and inert fixtures only; no cluster, VM or guest is contacted), from the repository root:
 `bash apps/bsod-detector/test/run-tests.sh` runs the Python unit tests and then every Bats suite, including
@@ -67,7 +72,7 @@ capture decisions) runs with `bash apps/bsod-detector/test/pytest/run-tests--pyt
 
 ## Evidence Directory Contents
 
-By default, an `intentional` run writes under `/mnt/persistent-bsod-evidence/` and a `watch` run under `${HOME}/bsod-evidence/` (created when missing); `BSOD_DET__EVIDENCE__DIR` can select another existing evidence directory, which preflight checks for a persistent filesystem and free space. `src/scripts/bsod-pipeline/bsod-runner.sh` runs `bsod-watcher.sh`, which writes the watcher files below:
+By default, a run writes under `${HOME}/bsod-evidence/` (created when missing); `BSOD_DET__EVIDENCE__DIR` can select another existing evidence directory, which preflight checks for a persistent filesystem and free space. `src/scripts/bsod-pipeline/bsod-runner.sh` runs `bsod-watcher.sh`, which writes the watcher files below:
 
 | File | Typical Size | Phase | Produced by | Description |
 |---|---|---|---|---|
@@ -98,6 +103,12 @@ End          → stage-errors.jsonl, evidence-summary.json, watcher.log
 ## Evidence Artifacts Deep Dive
 
 This section explains what each artifact contains and how to use it, with examples from a real pipeline run: `/mnt/persistent-bsod-evidence/20261013T070250Z-intentional-837674-22539`
+
+> **Historical samples.** That run used the since-retired intentional crash mode, so its run ID, evidence path and
+> summary mode (`intentional-rhov`) differ from a current run: a run ID now has the form
+> `<UTC timestamp>-watch-<pid>-<random>`, the default evidence directory is `${HOME}/bsod-evidence/`, and
+> `evidence-summary.json` reports `natural-rhov`, which also requires EVTX files, `checksums.sha256` and a passing
+> `events.json` result.
 
 ### Pre-Crash Configuration
 
@@ -362,7 +373,7 @@ still lists `events.json` as a required result and accepts it only when its `ok`
 
 **How to verify**:
 ```bash
-cd /mnt/persistent-bsod-evidence/20261013T070250Z-intentional-837674-22539
+cd "${HOME}/bsod-evidence/<run ID>"  # or the run directory under BSOD_DET__EVIDENCE__DIR
 sha256sum -c checksums.sha256  # Verify all files
 ```
 
@@ -432,7 +443,7 @@ The former `extraction.log` is no longer produced. Extraction now inherits stdou
 #### `evidence-summary.json` (3.2 KB)
 **What it contains**: Final pipeline verdict and complete artifact inventory.
 
-**Example**:
+**Example** (historical sample, see the note at the start of this section; a current run reports `natural-rhov`):
 ```json
 {
   "ok": true,
@@ -734,16 +745,15 @@ Lifecycle tests mock virtctl and oc; they do not prove scheduling, KVM availabil
 ```bash
 export BSOD_DET__VM__NAME=<your-vm-name>
 export BSOD_DET__NAMESPACE=<your-namespace>
-export BSOD_DET__CONFIRM_TARGET=<your-vm-name>
 # Optional: a digest-pinned recovery image. When unset or empty, the runner resolves
 # quay.io/konveyor/oadp-vmfr-access:latest to its current digest once per run (needs skopeo).
 # export BSOD_DET__RECOVERY__IMAGE="quay.io/konveyor/oadp-vmfr-access:latest@sha256:<digest>"
 
-# Intentional mode needs NotMyFault at C:\Temp\nmf\notmyfaultc64.exe on the guest; the runner does not stage it.
-bash src/scripts/bsod-pipeline/bsod-runner.sh --mode intentional 0x01
+# Passive: waits up to BSOD_DET__ARMED__TIMEOUT seconds (default 3600) for a crash that happens on its own.
+bash src/scripts/bsod-pipeline/bsod-runner.sh --mode watch
 ```
 
-See [`src/scripts/bsod-pipeline/README.md`](src/scripts/bsod-pipeline/README.md) for the passive `--mode watch` run and all options.
+See [`src/scripts/bsod-pipeline/README.md`](src/scripts/bsod-pipeline/README.md) for all options.
 
 Check result:
 ```bash
@@ -758,18 +768,18 @@ tail -30 $run/watcher.log
 ## Architecture
 
 ```
-bsod-pipeline/bsod-runner.sh --mode intentional <crashType> | --mode watch
+bsod-pipeline/bsod-runner.sh [--mode watch]
   │
-  ├── Mode, crash type, confirmation, names, explicit image digest and evidence mount checked before any cluster call
+  ├── Arguments, retired settings, names, explicit image digest and evidence mount checked before any cluster call
   ├── Default recovery image: quay.io/konveyor/oadp-vmfr-access:latest resolved once to its digest (skopeo); no fallback
-  ├── preflight-rhov.sh (intentional: --require-trigger, NotMyFault must already be on the guest)
+  ├── preflight-rhov.sh
   │               ├── Auto-create memory-dump PVC if missing
   │               ├── Auto-create evidence PVC if missing
-  │               ├── QGA ping (5 retries)
-  │               ├── Read-only crash-settings check (validate-crash-settings.ps1)
+  │               ├── QGA ping (5 retries) via bridge--host-guest.py
+  │               ├── Read-only crash-settings check (validate-crash-settings.ps1) via bridge--host-guest.py
+  │               ├── Read-only guest path check and pre-crash dump inventory via bridge--host-guest.py
   │               └── Write recovery-metadata.json
   ├── Best-effort pvpanic hot-add + on_crash=preserve; pre-bsod-domain.xml + vmi-spec.json
-  ├── intentional: remove stale MEMORY.DMP and Minidump files and prove they are gone (guest-agent.py)
   ├── host/bsod-watcher.sh --metadata recovery-metadata.json (background)
   │               ├── Arm: ping via bridge--host-guest.py, Panicked event watch, publish watcher-ready
   │               ├── Ping every 5s → crash decision (reliability.py)
@@ -778,8 +788,7 @@ bsod-pipeline/bsod-runner.sh --mode intentional <crashType> | --mode watch
   │               ├── Stop the VM (never restarted)
   │               ├── extract--guest-os--crash-info.sh (metadata-only offline NTFS archive)
   │               └── evidence-summary.json
-  ├── Wait for watcher readiness (this run's ID in watcher-ready)
-  ├── intentional: start notmyfaultc64.exe /crash <type> (guest-agent.py)
+  ├── Wait for watcher readiness (this run's ID in watcher-ready); nothing is injected
   └── Require watcher exit 0, an ok evidence-summary.json for this run and a Stopped VM
 ```
 
@@ -787,7 +796,7 @@ bsod-pipeline/bsod-runner.sh --mode intentional <crashType> | --mode watch
 
 ## Evidence Artifacts
 
-The pipeline attempts to write the following artifacts under a timestamped directory in the evidence directory (by default `/mnt/persistent-bsod-evidence/` for `intentional` runs and `${HOME}/bsod-evidence/` for `watch` runs):
+The pipeline attempts to write the following artifacts under a timestamped directory in the evidence directory (by default `${HOME}/bsod-evidence/`):
 
 | File | Size | Phase | Description |
 |---|---|---|---|
@@ -865,10 +874,9 @@ apps/bsod-detector/
 │   │   ├── host/
 │   │   │   ├── README.md
 │   │   │   ├── bsod-watcher.sh                # Watcher run by bsod-runner.sh
-│   │   │   ├── bridge--host-guest.py          # QGA bridge used by bsod-watcher.sh and a passive preflight
+│   │   │   ├── bridge--host-guest.py          # QGA bridge used by bsod-watcher.sh and preflight-rhov.sh
 │   │   │   ├── preflight-rhov.sh              # Pre-run validation
 │   │   │   ├── extract--guest-os--crash-info.sh       # Offline NTFS extraction
-│   │   │   ├── guest-agent.py                 # QGA PowerShell tunnel
 │   │   │   ├── reliability.py                 # Artifact validation + summary
 │   │   │   └── collect-host-signals.sh        # KVM/Hyper-V signal parser
 │   │   └── guest/
@@ -894,9 +902,8 @@ apps/bsod-detector/
 |---|---|---|---|
 | `BSOD_DET__VM__NAME` | **Yes** | — | Target VM name — no default |
 | `BSOD_DET__NAMESPACE` | **Yes** | — | Kubernetes namespace — no default |
-| `BSOD_DET__CONFIRM_TARGET` | `intentional` mode | — | Must equal `BSOD_DET__VM__NAME` — authorization guard against wrong-VM crashes |
 | `BSOD_DET__ARMED__TIMEOUT` | No | `3600` (also when empty; never prompted for) | Watcher deadline in seconds; `bsod-runner.sh` passes it to the watcher as `BSOD_DET__TIMEOUT__ARMED` |
-| `BSOD_DET__EVIDENCE__DIR` | No | `watch`: `${HOME}/bsod-evidence` (created when missing, absolute `HOME` required); `intentional`: `/mnt/persistent-bsod-evidence` | Evidence storage root; an explicit value must already exist |
+| `BSOD_DET__EVIDENCE__DIR` | No | `${HOME}/bsod-evidence` (created when missing, absolute `HOME` required) | Evidence storage root; an explicit value must already exist |
 | `BSOD_DET__EVIDENCE__MIN_FREE_GIB` | No | `20` | Free space preflight requires on the filesystem that contains the evidence directory (0 disables) |
 | `BSOD_DET__SNAPSHOT__CLASS` | No | — | Storage snapshot class |
 | `BSOD_DET__MEMORY__DUMP_PVC` | No | — | Memory dump PVC name |

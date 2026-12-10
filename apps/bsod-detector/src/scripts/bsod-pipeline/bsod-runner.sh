@@ -1,30 +1,24 @@
 #!/usr/bin/env bash
 typeset useMsg=''; read -rd '' useMsg 0<<'useMsg-EOF'
-RHOV BSOD pipeline for an explicitly disposable test VM:
-preflight -> [intentional: clear old dumps] -> watcher armed -> [intentional: inject] -> offline extraction.
-The watcher (../host/bsod-watcher.sh) never restarts the VM, so a successful run leaves it Stopped. This script never starts it.
+RHOV BSOD pipeline for an explicitly disposable test VM, passive only:
+preflight -> watcher armed -> wait for a crash that happens on its own -> offline extraction.
+Nothing is injected and existing guest crash dumps are not deleted. The watcher (../host/bsod-watcher.sh) never
+restarts the VM, so a successful run leaves it Stopped. This script never starts it.
 
 Usage:
-    bsod-runner.sh --mode intentional <crashType>
-    bsod-runner.sh --mode watch
+    bsod-runner.sh [--mode watch]
 
 Where:
-    --mode      intentional  Crash the VM on purpose with NotMyFault <crashType>. Preflight requires
-                             C:\Temp\nmf\notmyfaultc64.exe on the guest; this script does not stage it.
-                watch        Passive: wait for a crash that happens on its own. Nothing is injected,
-                             NotMyFault is not required and existing guest crash dumps are not deleted.
-                Prompted for when omitted on a terminal. Required otherwise.
-    crashType   NotMyFault crash type, 0x01 - 0x09. Intentional mode only, no default.
+    --mode watch  Optional: watching passively is the only behaviour, so nothing is prompted for. Any other mode,
+                  including the retired intentional mode, and any other argument are refused before any check or call.
 
 Environment:
     BSOD_DET__NAMESPACE, BSOD_DET__VM__NAME  Target VM (required, Kubernetes DNS labels).
-    BSOD_DET__CONFIRM_TARGET                 Must equal BSOD_DET__VM__NAME (intentional mode only).
     BSOD_DET__ARMED__TIMEOUT                 Watcher deadline in seconds (default when unset or empty: 3600).
                                              Passed to the watcher as BSOD_DET__TIMEOUT__ARMED; a different
                                              BSOD_DET__TIMEOUT__ARMED is refused.
-    BSOD_DET__EVIDENCE__DIR                  Existing evidence directory, not a symlink. Default: ${HOME}/bsod-evidence in watch
-                                             mode (created, mode 0700, when missing), /mnt/persistent-bsod-evidence in
-                                             intentional mode.
+    BSOD_DET__EVIDENCE__DIR                  Existing evidence directory, not a symlink. Default: ${HOME}/bsod-evidence
+                                             (created, mode 0700, when missing).
     BSOD_DET__RECOVERY__IMAGE                Recovery image, digest-pinned (IMAGE[:TAG]@sha256:DIGEST) as preflight requires;
                                              used as given. When unset or empty, quay.io/konveyor/oadp-vmfr-access:latest is
                                              resolved once per run with `skopeo inspect` to its current digest, and the
@@ -32,8 +26,9 @@ Environment:
     BSOD_EVIDENCE_VOLUME_KIND, BSOD_DET__EVIDENCE__STORAGE_ID, BSOD_DET__MEMORY__DUMP_PVC, BSOD_DET__SNAPSHOT__CLASS,
     BSOD_DET__READY__TIMEOUT (300), BSOD_DET__PREFLIGHT__TIMEOUT (1800),
     BSOD_DET__RECOVERY__RESOLVE_TIMEOUT (60)  Optional overrides.
-    BSOD_DET__GUEST_AGENT__BIN               Optional guest-agent.py replacement, also read by preflight. Intentional
-                                             mode needs its exec-crash, which bridge--host-guest.py does not provide.
+    BSOD_DET__CONFIRM_TARGET, BSOD_DET__GUEST_AGENT__BIN
+                                             Settings of the retired intentional mode: a non-empty value is refused
+                                             before any check or call.
     The watcher's other settings still apply. See README.md next to this script.
 useMsg-EOF
 set -euxo pipefail; shopt -s inherit_errexit
@@ -42,11 +37,11 @@ umask 077
 typeset scrDir=''; scrDir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 typeset scrName="${BASH_SOURCE[0]##*/}"; scrName="${scrName%.sh}"
 typeset hostDir="${scrDir}/../host"
-typeset mode='' crashType='' preflightPid='' watcherPid=''
-typeset -i isIntentional=0 es=0
+typeset preflightPid='' watcherPid='' retiredName=''
+typeset -i es=0
 typeset vm="${BSOD_DET__VM__NAME:-}" ns="${BSOD_DET__NAMESPACE:-}"
 typeset armedTimeout="${BSOD_DET__ARMED__TIMEOUT:-}"
-# The default depends on the mode and is set once the mode is known.
+# Default: ${HOME}/bsod-evidence, set below once HOME is checked.
 typeset evidenceRoot="${BSOD_DET__EVIDENCE__DIR:-}"
 typeset -i isEvidenceCreatable=0 isEvidenceMissing=0
 typeset evidenceKind="${BSOD_EVIDENCE_VOLUME_KIND:-pvc}"
@@ -55,17 +50,13 @@ typeset memoryPvc="${BSOD_DET__MEMORY__DUMP_PVC:-${vm}-memdump}"
 typeset snapClass="${BSOD_DET__SNAPSHOT__CLASS:-ocs-storagecluster-rbdplugin-snapclass}"
 # The trusted recovery image repository's tag that is resolved to a digest below when BSOD_DET__RECOVERY__IMAGE is unset.
 typeset recoveryRef='quay.io/konveyor/oadp-vmfr-access:latest'
-# Read from BSOD_DET__RECOVERY__IMAGE once the mode is known; see the trace note below.
+# Read from BSOD_DET__RECOVERY__IMAGE below, with xtrace off; see the trace note there.
 typeset recoveryImage='' recoveryTraced=''
 typeset readyTimeout="${BSOD_DET__READY__TIMEOUT:-300}"
 typeset preflightTimeout="${BSOD_DET__PREFLIGHT__TIMEOUT:-1800}"
 typeset resolveTimeout="${BSOD_DET__RECOVERY__RESOLVE_TIMEOUT:-60}"
-typeset nmfGuest='C:\Temp\nmf\notmyfaultc64.exe'
 # Same patterns preflight-rhov.sh enforces (ValidName, evidence storage ID, positive integer values).
 typeset dnsLabelRe='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$' evidenceIdRe='^[A-Za-z0-9][A-Za-z0-9._:/-]+$' posIntRe='^[1-9][0-9]*$'
-# Intentional-mode guest commands only; the watcher reaches the guest through ../host/bridge--host-guest.py.
-typeset -a guestAgentArr=(python3 "${hostDir}/guest-agent.py")
-[ -z "${BSOD_DET__GUEST_AGENT__BIN:-}" ] || guestAgentArr=("${BSOD_DET__GUEST_AGENT__BIN}")
 typeset -a timeoutArr=(timeout --signal=TERM --kill-after=5)
 
 # `set +x` keeps xtrace from printing the usage text a second time.
@@ -89,46 +80,37 @@ trap Cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Watching passively is the only behaviour: --mode is optional and nothing is prompted for or read from stdin. Every
+# value is checked as it is parsed, so a retired or unknown mode is refused even next to `--mode watch`.
 while (($#)); do
     case "${1}" in
-      (--mode)      (($# >= 2)) || Usage '--mode needs a value'; mode="${2}"; shift 2;;
+      (--mode)
+        (($# >= 2)) || Usage '--mode needs a value'
+        case "${2}" in
+          (watch)       ;;
+          (intentional) Usage 'intentional crash mode was retired: this script only watches passively (--mode watch)';;
+          (*)           Usage "unsupported mode '${2}' (supported: watch)";;
+        esac
+        shift 2
+        ;;
       (-h|--help)   set +x; echo "${useMsg}"; exit 0;;
       (-*)          Usage "unknown option: ${1}";;
-      (*)
-        [ -z "${crashType}" ] || Usage "unexpected argument: ${1}"
-        crashType="${1}"; shift
-        ;;
+      (*)           Usage "unexpected argument: ${1} (this script takes no positional arguments)";;
     esac
 done
+# Settings of the retired intentional mode are refused rather than ignored, before any check, lookup or call.
+for retiredName in BSOD_DET__CONFIRM_TARGET BSOD_DET__GUEST_AGENT__BIN; do
+    [ -z "${!retiredName:-}" ] ||
+        Die "${retiredName} belongs to the retired intentional mode and is no longer read; unset it"
+done
 
-# Ask only on a terminal. A non-interactive caller must choose, so nothing is ever injected by default.
-[ -n "${mode}" ] || ! [ -t 0 ] || read -rp 'Mode (intentional|watch): ' mode || true
-case "${mode}" in
-  (intentional)
-    [ -n "${crashType}" ] || ! [ -t 0 ] || read -rp 'NotMyFault crash type (0x01 - 0x09): ' crashType || true
-    case "${crashType}" in
-      (0x0[1-9]) ;;
-      ('') Usage 'a crash type is required with --mode intentional (no default: it crashes the VM)';;
-      (*)  Usage "unsupported NotMyFault crash type '${crashType}' (supported: 0x01 - 0x09)";;
-    esac
-    isIntentional=1
-    ;;
-  (watch) [ -z "${crashType}" ] || Usage 'a crash type is only valid with --mode intentional';;
-  ('')    Usage '--mode intentional|watch is required';;
-  (*)     Usage "unsupported mode '${mode}' (supported: intentional, watch)";;
-esac
-
-# A watch run defaults to a directory in the operator's home, which it may create (below, just before the run directory);
-# intentional mode keeps its evidence mount. An explicit BSOD_DET__EVIDENCE__DIR is never created.
+# Without BSOD_DET__EVIDENCE__DIR the run uses a directory in the operator's home, which it may create (below, just
+# before the run directory). An explicit BSOD_DET__EVIDENCE__DIR is never created.
 if [ -z "${evidenceRoot}" ]; then
-    if ((isIntentional)); then
-        evidenceRoot='/mnt/persistent-bsod-evidence'
-    else
-        # Only an absolute HOME gives a predictable default; an unset, empty or relative one stops the run.
-        [[ "${HOME:-}" == /* ]] ||
-            Die "watch mode needs an absolute HOME for its default evidence directory, or set BSOD_DET__EVIDENCE__DIR (got HOME: '${HOME:-}')"
-        evidenceRoot="${HOME%/}/bsod-evidence"; isEvidenceCreatable=1
-    fi
+    # Only an absolute HOME gives a predictable default; an unset, empty or relative one stops the run.
+    [[ "${HOME:-}" == /* ]] ||
+        Die "watch mode needs an absolute HOME for its default evidence directory, or set BSOD_DET__EVIDENCE__DIR (got HOME: '${HOME:-}')"
+    evidenceRoot="${HOME%/}/bsod-evidence"; isEvidenceCreatable=1
 fi
 # Without trailing slashes, the symlink test below checks the link itself rather than its target.
 while [[ "${evidenceRoot}" == ?*/ ]]; do evidenceRoot="${evidenceRoot%/}"; done
@@ -138,35 +120,29 @@ while [[ "${evidenceRoot}" == ?*/ ]]; do evidenceRoot="${evidenceRoot%/}"; done
     Die "BSOD_DET__VM__NAME and BSOD_DET__NAMESPACE must identify the disposable RHOV test VM as Kubernetes DNS labels (got: '${ns}/${vm}')"
 [[ "${readyTimeout}" =~ ${posIntRe} && "${preflightTimeout}" =~ ${posIntRe} && "${resolveTimeout}" =~ ${posIntRe} ]] ||
     Die 'BSOD_DET__READY__TIMEOUT, BSOD_DET__PREFLIGHT__TIMEOUT and BSOD_DET__RECOVERY__RESOLVE_TIMEOUT must be positive integers'
-# Trace note: a watch run keeps the recovery image digest out of the shell trace. The few statements that carry the
-# image run with xtrace off, and digest-free `:` lines (recoveryTraced) stand in for them. Error messages, the
-# reference preflight and the watcher receive and the recorded metadata keep the full digest; intentional mode traces
-# these statements as before.
-((isIntentional)) || set +x
+# Trace note: the recovery image digest stays out of the shell trace. The few statements that carry the image run with
+# xtrace off, and digest-free `:` lines (recoveryTraced) stand in for them. Error messages, the reference preflight and
+# the watcher receive and the recorded metadata keep the full digest.
+set +x
 recoveryImage="${BSOD_DET__RECOVERY__IMAGE:-}"
 # An explicit image is used as given, without a lookup, so it must already be pinned.
 [ -z "${recoveryImage}" ] || [[ "${recoveryImage}" =~ @sha256:[0-9a-fA-F]{64}$ ]] ||
     Die "BSOD_DET__RECOVERY__IMAGE must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>) or unset (got: '${recoveryImage}')"
-((isIntentional)) || set -x
+set -x
 [[ "${snapClass}" =~ ${dnsLabelRe} && "${memoryPvc}" =~ ${dnsLabelRe} ]] ||
     Die "BSOD_DET__SNAPSHOT__CLASS and BSOD_DET__MEMORY__DUMP_PVC must be Kubernetes DNS labels (got: '${snapClass}', '${memoryPvc}')"
 [[ "${evidenceKind}" =~ ^(pvc|network|csi)$ && "${evidenceId}" =~ ${evidenceIdRe} ]] ||
     Die "BSOD_EVIDENCE_VOLUME_KIND must be pvc, network or csi and BSOD_DET__EVIDENCE__STORAGE_ID a stable storage ID (got: '${evidenceKind}', '${evidenceId}')"
-# Only the watch-mode default may be absent (nothing at all there, not even a dangling symlink).
+# Only the default may be absent (nothing at all there, not even a dangling symlink).
 if ((isEvidenceCreatable)) && [[ ! -e "${evidenceRoot}" && ! -L "${evidenceRoot}" ]]; then
     isEvidenceMissing=1
 else
     [[ -d "${evidenceRoot}" && ! -L "${evidenceRoot}" ]] ||
         Die "evidence mount must be an existing non-symlink directory (BSOD_DET__EVIDENCE__DIR): ${evidenceRoot}"
 fi
-if ((isIntentional)); then
-    # The target location is not authorization: the operator must name the VM again.
-    [ "${BSOD_DET__CONFIRM_TARGET:-}" = "${vm}" ] ||
-        Die "BSOD_DET__CONFIRM_TARGET must be set to '${vm}' to authorize crashing this VM (got: '${BSOD_DET__CONFIRM_TARGET:-<unset>}')"
-fi
-# Without BSOD_DET__ARMED__TIMEOUT (unset or empty) both modes use 3600 seconds, on a terminal or not; nothing is
+# Without BSOD_DET__ARMED__TIMEOUT (unset or empty) the deadline is 3600 seconds, on a terminal or not; nothing is
 # prompted.
-# Validated here because the watcher rejects a bad deadline only after preflight, the domain patch and the dump cleanup.
+# Validated here because the watcher rejects a bad deadline only after preflight and the domain patch.
 armedTimeout="${armedTimeout:-3600}"
 [[ "${armedTimeout}" =~ ${posIntRe} ]] || Die 'BSOD_DET__ARMED__TIMEOUT must be a positive integer'
 # The watcher gets this deadline as BSOD_DET__TIMEOUT__ARMED (see below), so a caller's different value of that name is refused
@@ -176,7 +152,7 @@ armedTimeout="${armedTimeout:-3600}"
 # Without an explicit image, the trusted repository's :latest tag is resolved once, here, and that exact pinned reference
 # goes to preflight and the watcher. A failed, timed-out or malformed lookup stops the run; there is no fallback to the
 # unpinned tag. skopeo uses its own registry configuration and certificate verification.
-((isIntentional)) || set +x
+set +x
 if [ -z "${recoveryImage}" ]; then
     typeset recoveryDigest='' pinHint='or set BSOD_DET__RECOVERY__IMAGE to a digest-pinned image'
     # The lookup command is traced inside its subshell; its result, the digest, is not.
@@ -187,26 +163,21 @@ if [ -z "${recoveryImage}" ]; then
         Die "resolving ${recoveryRef} returned no valid digest (got: '${recoveryDigest}'); ${pinHint}"
     recoveryImage="${recoveryRef}@${recoveryDigest}"
 fi
-((isIntentional)) || set -x
-((isIntentional)) || recoveryTraced="${recoveryImage%%@sha256:*}@sha256:<not traced>"
+set -x
+recoveryTraced="${recoveryImage%%@sha256:*}@sha256:<not traced>"
 
-typeset runId=''; runId="$(date -u +%Y%m%dT%H%M%SZ)-${mode}-$$-${RANDOM}"
+typeset runId=''; runId="$(date -u +%Y%m%dT%H%M%SZ)-watch-$$-${RANDOM}"
 typeset outDir="${evidenceRoot}/${runId}"
 typeset metadataFile="${outDir}/recovery-metadata.json" readyFile="${outDir}/watcher-ready"
-((isIntentional)) || set +x
+set +x
 typeset -a commonArgArr=(
     --ns "${ns}" --vm "${vm}" --out "${outDir}" --metadata "${metadataFile}" --run-id "${runId}"
     --evidence-mount "${evidenceRoot}" --evidence-volume-kind "${evidenceKind}" --evidence-storage-id "${evidenceId}"
     --snap-class "${snapClass}" --recovery-image "${recoveryImage}" --memory-dump-pvc "${memoryPvc}"
 )
 typeset -a preflightArgArr=("${commonArgArr[@]}") watchArgArr=("${commonArgArr[@]}" --ready-file "${readyFile}")
-((isIntentional)) || set -x
-if ((isIntentional)); then
-    # `--require-trigger` makes preflight also require NotMyFault on the guest.
-    preflightArgArr+=(--require-trigger)
-    watchArgArr+=(--intentional)
-fi
-# The missing watch-mode default is created only now, after every check above: one level, mode 0700 (umask 077), and
+set -x
+# The missing default is created only now, after every check above: one level, mode 0700 (umask 077), and
 # never through an existing path, so a symlink or file placed there in the meantime stops the run.
 if ((isEvidenceMissing)); then
     mkdir -- "${evidenceRoot}" || Die "cannot create the default evidence directory ${evidenceRoot}"
@@ -215,13 +186,11 @@ mkdir "${outDir}" || Die "cannot create unique run directory ${outDir}"
 
 # `timeout` runs preflight in its own process group, so a foreground run would hold INT/TERM until preflight ends.
 # In the background, a trapped signal interrupts `wait` at once and Cleanup stops preflight through `timeout`.
-((isIntentional)) || {
-    : "${timeoutArr[@]}" "${preflightTimeout}" "${hostDir}/preflight-rhov.sh" \
-        "${preflightArgArr[@]/#*@sha256:*/"${recoveryTraced}"}"
-    set +x
-}
+: "${timeoutArr[@]}" "${preflightTimeout}" "${hostDir}/preflight-rhov.sh" \
+    "${preflightArgArr[@]/#*@sha256:*/"${recoveryTraced}"}"
+set +x
 "${timeoutArr[@]}" "${preflightTimeout}" "${hostDir}/preflight-rhov.sh" "${preflightArgArr[@]}" &
-((isIntentional)) || set -x
+set -x
 preflightPid=$!
 wait "${preflightPid}" || es=$?
 preflightPid=''
@@ -231,8 +200,8 @@ typeset launcherTsv='' pod='' dom=''
 launcherTsv="$(jq -er '[.launcherPod, .domain] | select(all(type == "string" and . != "")) | @tsv' "${metadataFile}")" ||
     Die "preflight metadata does not name the launcher Pod and domain: ${metadataFile}"
 IFS=$'\t' read -r pod dom 0<<< "${launcherTsv}"
-# Read by guest-agent.py for the dump cleanup and the intentional crash command. The watcher inherits them; its bridge
-# accepts the domain only as <ns>_<vm>, which is what preflight records.
+# The watcher inherits the launcher Pod and domain preflight recorded; its bridge accepts the domain only as <ns>_<vm>,
+# which is what preflight records.
 export BSOD_DET__POD__NAME="${pod}" BSOD_DET__DOMAIN__NAME="${dom}"
 
 # Best effort: hot-add pvpanic so the BSOD is reported to QEMU instead of a hard reset, and persist
@@ -251,25 +220,13 @@ Oc 25 exec "${pod}" -- bash -o pipefail -xc '
 Oc 25 exec "${pod}" -- virsh dumpxml "${dom}" 1> "${outDir}/pre-bsod-domain.xml" || rm -f "${outDir}/pre-bsod-domain.xml"
 Oc 10 get "vmi/${vm}" -o json 1> "${outDir}/vmi-spec.json" || rm -f "${outDir}/vmi-spec.json"
 
-if ((isIntentional)); then
-    # Clear old dumps so any dump found after the crash belongs to this run, then prove the guest is clean.
-    typeset cleanState=''
-    cleanState="$(RunTimed 60 "${guestAgentArr[@]}" exec powershell.exe -NoProfile -Command \
-        "Remove-Item 'C:\Windows\MEMORY.DMP' -Force -ErrorAction SilentlyContinue; Remove-Item 'C:\Windows\Minidump\*.dmp' -Force -ErrorAction SilentlyContinue; [ordered]@{memory=(Test-Path 'C:\Windows\MEMORY.DMP');minidumpCount=@(Get-ChildItem 'C:\Windows\Minidump\*.dmp' -ErrorAction SilentlyContinue).Count}|ConvertTo-Json -Compress")" ||
-        Die 'guest dump cleanup command failed or timed out' "$?"
-    jq -e '.memory == false and .minidumpCount == 0' 0<<< "${cleanState}" 1> /dev/null ||
-        Die "guest dump cleanup could not be proven: ${cleanState}"
-fi
-
 # The watcher reads BSOD_DET__TIMEOUT__ARMED before the legacy BSOD_DET__ARMED__TIMEOUT, so the validated deadline goes
 # under that name.
-((isIntentional)) || {
-    : BSOD_DET__TIMEOUT__ARMED="${armedTimeout}" bash "${hostDir}/bsod-watcher.sh" \
-        "${watchArgArr[@]/#*@sha256:*/"${recoveryTraced}"}"
-    set +x
-}
+: BSOD_DET__TIMEOUT__ARMED="${armedTimeout}" bash "${hostDir}/bsod-watcher.sh" \
+    "${watchArgArr[@]/#*@sha256:*/"${recoveryTraced}"}"
+set +x
 BSOD_DET__TIMEOUT__ARMED="${armedTimeout}" bash "${hostDir}/bsod-watcher.sh" "${watchArgArr[@]}" &
-((isIntentional)) || set -x
+set -x
 watcherPid=$!
 
 # Poll with `read` (no subshell per check) until the watcher publishes this run's ID.
@@ -286,14 +243,8 @@ until [ -s "${readyFile}" ] && read -r readyId 0< "${readyFile}" && [ "${readyId
 done
 
 printf '%s: watcher armed for %s/%s (run %s).\n' "${scrName}" "${ns}" "${vm}" "${runId}"
-if ((isIntentional)); then
-    # Returns once the guest agent confirms the process started or the guest disconnects.
-    RunTimed 90 "${guestAgentArr[@]}" exec-crash "${nmfGuest}" /accepteula /crash "${crashType}" 1> /dev/null ||
-        Die 'intentional guest crash command exited nonzero or did not disconnect as expected' "$?"
-else
-    printf '%s: watching passively; nothing is injected. Evidence is captured if the guest crashes within %ss (BSOD_DET__ARMED__TIMEOUT).\n' \
-        "${scrName}" "${armedTimeout}"
-fi
+printf '%s: watching passively; nothing is injected. Evidence is captured if the guest crashes within %ss (BSOD_DET__ARMED__TIMEOUT).\n' \
+    "${scrName}" "${armedTimeout}"
 
 wait "${watcherPid}" || es=$?
 watcherPid=''

@@ -15,8 +15,7 @@ These scripts manage the full BSOD detection and artifact extraction pipeline or
 | `preflight-rhov.sh` | Fail-closed pre-run validation; generates recovery metadata |
 | `bsod-watcher.sh` | Crash watcher run by `../bsod-pipeline/bsod-runner.sh`; reaches the guest only through `bridge--host-guest.py` |
 | `extract--guest-os--crash-info.sh` | Offline NTFS artifact extraction from stopped guest disk |
-| `bridge--host-guest.py` | QEMU Guest Agent bridge (`ping`, `exec`, `put`, `psfile`) on an explicit, validated target |
-| `guest-agent.py` | Python CLI for QEMU Guest Agent communication (PowerShell tunnel) |
+| `bridge--host-guest.py` | QEMU Guest Agent bridge (`ping`, `exec`, `put`, `psfile`) on an explicit, validated target; the only guest path of the watcher and preflight |
 | `reliability.py` | Artifact validation, decision logic, summary generation |
 | `collect-host-signals.sh` | Parse host-side KVM/Hyper-V crash correlation signals |
 
@@ -26,10 +25,10 @@ These scripts manage the full BSOD detection and artifact extraction pipeline or
 
 ### Pipeline entry point: `../bsod-pipeline/bsod-runner.sh`
 
-The entry point for one evidence run against a disposable test VM. Its modes (`intentional`, `watch`), gates, environment
-variables, effects and troubleshooting are in [`../bsod-pipeline/README.md`](../bsod-pipeline/README.md). It runs
-`preflight-rhov.sh`, then `bsod-watcher.sh` with the preflight metadata and a readiness file, and uses `guest-agent.py` only for
-its `intentional`-mode dump cleanup and NotMyFault start.
+The entry point for one passive evidence run against a disposable test VM; the intentional crash mode is retired. Its
+options, environment variables, effects and troubleshooting are in [`../bsod-pipeline/README.md`](../bsod-pipeline/README.md).
+It runs `preflight-rhov.sh`, then `bsod-watcher.sh` with the preflight metadata and a readiness file, and sends no guest
+command itself.
 
 ---
 
@@ -60,17 +59,14 @@ runs `preflight-rhov.sh` itself. Run `bsod-watcher.sh --help` for the options.
 - The target comes from `BSOD_DET__NS` (or `BSOD_DET__NAMESPACE`), `BSOD_DET__VM__NAME` and `BSOD_DET__POD__NAME`, validated
   before any `oc` call; the domain is always `<ns>_<vm>` and nothing is discovered.
 - `psfile` adds no `-ExecutionPolicy` override, so the guest's configured policy applies.
-- `preflight-rhov.sh` runs it for every guest call of a passive run (no `--require-trigger` and no
-  `BSOD_DET__GUEST_AGENT__BIN`): the agent ping, the read-only crash-settings validation and the two fixed checks, and
-  for every guest call when `BSOD_DET__GUEST_AGENT__BIN` names it.
-  `bsod-runner.sh` reads that variable too, so do not point it at the bridge for an `intentional` run: the bridge has no
-  crash launcher.
+- `preflight-rhov.sh` runs it for every guest call: the agent ping, the read-only crash-settings validation and the two
+  fixed read-only checks. `bsod-watcher.sh` runs it for its arming and watch pings.
 
 ---
 
 ### `preflight-rhov.sh`
 
-**Purpose**: Fail-closed check before a watcher is armed or a crash is injected. Every failed check stops the script with
+**Purpose**: Fail-closed check of a passive run before a watcher is armed. Every failed check stops the script with
 `preflight-rhov: ERROR: [<phase>] <message>`, which appears in the xtrace output on stderr, and a nonzero exit. On success
 it writes the recovery metadata that `bsod-watcher.sh` and `extract--guest-os--crash-info.sh` read.
 
@@ -79,21 +75,22 @@ it writes the recovery metadata that `bsod-watcher.sh` and `extract--guest-os--c
 ```
 preflight-rhov.sh --ns NS --vm VM --out RUN_DIR --metadata FILE --run-id ID \
     --evidence-mount MOUNT --evidence-volume-kind pvc|network|csi --evidence-storage-id ID \
-    --snap-class CLASS --recovery-image IMAGE@sha256:DIGEST --memory-dump-pvc PVC [--disk-target vda] [--require-trigger]
+    --snap-class CLASS --recovery-image IMAGE@sha256:DIGEST --memory-dump-pvc PVC [--disk-target vda]
 ```
 
-Callers: `../bsod-pipeline/bsod-runner.sh` (with `--require-trigger` in `intentional` mode), and `bsod-watcher.sh` when started
-without `--metadata`. Each creates `RUN_DIR` inside the evidence directory before it calls preflight.
+`--require-trigger` and a non-empty `BSOD_DET__GUEST_AGENT__BIN`, both from the retired intentional crash mode, are refused in
+the `args` phase, before any tool, cluster or guest call.
+
+Callers: `../bsod-pipeline/bsod-runner.sh`, and `bsod-watcher.sh` when started without `--metadata`. Each creates `RUN_DIR`
+inside the evidence directory before it calls preflight.
 
 **Prerequisites**:
 - Local tools: `oc`, `virtctl` (with `memory-dump get` and `memory-dump download`), `jq`, `python3`, `sha256sum`, `findmnt`,
   `timeout`, `realpath`, `sync`.
-- Host helpers in this directory: readable `guest-agent.py` (run by a `--require-trigger` preflight and by `bsod-runner.sh`
-  for its `intentional`-mode commands; not needed by a passive preflight without `BSOD_DET__GUEST_AGENT__BIN`, which
-  runs `bridge--host-guest.py` instead, found by name, Python 3.9 or later) and `reliability.py` (run
-  by preflight and `bsod-watcher.sh`), and executable `extract--guest-os--crash-info.sh` and `collect-host-signals.sh` (run by
-  `bsod-watcher.sh` after a crash). They are required even when `BSOD_DET__GUEST_AGENT__BIN` or the watcher's
-  `BSOD_DET__HOST_SIGNALS__BIN` replaces one of them.
+- Host helpers in this directory: readable `reliability.py` (run by preflight and `bsod-watcher.sh`) and executable
+  `extract--guest-os--crash-info.sh` and `collect-host-signals.sh` (run by `bsod-watcher.sh` after a crash), required even
+  when the watcher's `BSOD_DET__HOST_SIGNALS__BIN` replaces one of them, plus a readable `bridge--host-guest.py` (found by
+  name, Python 3.9 or later), through which preflight makes every guest call.
 - Guest inputs: `validate-crash-settings.ps1` and `src/data/crash-control.json`.
 - Cluster: a running VMI whose VM has `runStrategy: Manual`, one running `virt-launcher` Pod, a Block-mode guest PVC, a snapshot
   class whose driver matches the guest PVC provisioner, the VolumeSnapshot API, and the RBAC permissions listed in the script.
@@ -109,8 +106,7 @@ to download, stage or run any program. There is no fallback to `configure-dumps.
 `BSOD_DET__CONFIGURE__DUMPS` is only a deprecated alias for the validator path, and a file with any other name is refused.
 
 **Input discovery**: input files are found by name, so preflight does not hardcode which directory each one is in.
-`validate-crash-settings.ps1`, `crash-control.json`, `reliability.py`, and either `bridge--host-guest.py` (a passive run
-without `BSOD_DET__GUEST_AGENT__BIN`) or `guest-agent.py` (any other run) are looked up in
+`validate-crash-settings.ps1`, `crash-control.json`, `reliability.py` and `bridge--host-guest.py` are looked up in
 `src/scripts/guest`, `src/scripts/host`, `src/scripts/bsod-pipeline` (skipped when absent) and `src/data`. Exactly one regular
 file must match; a missing file or a name found in more than one directory is fatal.
 
@@ -118,7 +114,7 @@ file must match; a missing file or a name found in more than one directory is fa
 
 | Phase | Checks | Side effects |
 |---|---|---|
-| `args`, `tools`, `config` | Known flags; required tools; required values; run ID format; DNS-label names; evidence kind and storage ID; recovery image digest pin; `BSOD_DET__EVIDENCE__MIN_FREE_GIB` format; validator override name | None |
+| `args`, `tools`, `config` | Known flags (the retired `--require-trigger` and a non-empty `BSOD_DET__GUEST_AGENT__BIN` are refused); required tools; required values; run ID format; DNS-label names; evidence kind and storage ID; recovery image digest pin; `BSOD_DET__EVIDENCE__MIN_FREE_GIB` format; validator override name | None |
 | `local-inputs` | Watcher helpers in this directory (see Prerequisites); input discovery (above); `virtctl memory-dump` support | None |
 | `evidence-storage` | Evidence directory exists and is not a symlink. Without the identity marker (below): the filesystem that contains it (`findmnt -T`) is not `overlay`, `tmpfs`, `ramfs` or `rootfs`, is a network filesystem for kind `network`, and has at least the free-space floor available | None |
 | `run-output` | `--out` resolves to a direct child of the evidence directory named after the run ID; checked before it is created. It must then be empty and writable | Creates `RUN_DIR` if missing, sets it to `0700`, writes and removes a durability probe file |
@@ -126,7 +122,7 @@ file must match; a missing file or a name found in more than one directory is fa
 | `storage` | Evidence PVC (unless kind `network` with the identity marker) and memory-dump PVC are Bound and Filesystem mode; memory-dump PVC differs from the guest PVC; snapshot driver matches the provisioner; VolumeSnapshot API present | Creates a missing PVC (ReadWriteOnce, guest storage class; evidence `BSOD_DET__EVIDENCE__STORAGE_SIZE`, memory-dump guest disk size) and waits up to 120 s for it to bind |
 | `rbac` | `oc auth can-i` in the VM namespace: first `create` on the `pods/portforward` subresource (see Port-forward permission), then the VM, Pod, event, PVC and VolumeSnapshot permissions listed in the script | None |
 | `recovery-image` | A probe Pod checks the recovery image for `bash` and `guestfish`, runs `guestfish --version` and must succeed within 120 s | Temporary Pod (restricted profile: non-root, `RuntimeDefault` seccomp, no privilege escalation, read-only root filesystem, all capabilities dropped, no service-account token), deleted afterwards and on exit |
-| `guest` | QEMU guest agent answers one of 5 pings; validator JSON is exactly one document with `script`, `action: validated`, `ok`, `matchesRecommended`, `pageFile.adequate` true and `current.AutoReboot` 0; with `--require-trigger`, `C:\Temp\nmf\notmyfaultc64.exe` already present (checked only; preflight never downloads, stages or runs it); `C:\Windows` present; `MEMORY.DMP` inventory | Uploads the validator and `crash-control.json` to `C:\Windows\Temp` |
+| `guest` | Every call through `bridge--host-guest.py`: QEMU guest agent answers one of 5 pings; validator JSON is exactly one document with `script`, `action: validated`, `ok`, `matchesRecommended`, `pageFile.adequate` true and `current.AutoReboot` 0; `C:\Windows` present; `MEMORY.DMP` inventory | Uploads the validator and `crash-control.json` to `C:\Windows\Temp` |
 | `metadata` | All metadata fields present | Writes `--metadata` (mode `0600`, through a temporary file) |
 
 Preflight does not change the VM lifecycle, guest registry, page file or guest agent, and does not reboot the guest.
@@ -167,15 +163,14 @@ recorded unchanged in the metadata. Offline extraction selects its own image (`B
 | `BSOD_DET__VALIDATE__CRASH_SETTINGS` | found by name | Guest validator path; the file must be named `validate-crash-settings.ps1` |
 | `BSOD_DET__CONFIGURE__DUMPS` | — | Deprecated alias for `BSOD_DET__VALIDATE__CRASH_SETTINGS` (same name rule) |
 | `BSOD_DET__CRASH_CONTROL__FILE` | found by name | `crash-control.json` path |
-| `BSOD_DET__GUEST_AGENT__BIN` | `python3 guest-agent.py`; a passive run uses `bridge--host-guest.py` for every guest call | Guest-agent command for every guest call when set (tests use a stub) |
+| `BSOD_DET__GUEST_AGENT__BIN` | — | Retired with the intentional crash mode: a non-empty value is refused in the `args` phase |
 
-For `guest-agent.py` and `bridge--host-guest.py`, preflight exports `BSOD_DET__NAMESPACE`, `BSOD_DET__VM__NAME`,
-`BSOD_DET__POD__NAME` and `BSOD_DET__DOMAIN__NAME`. In a passive run every guest call goes through the bridge: the agent
-ping, the read-only crash-settings validation and the two fixed checks (guest paths, pre-crash dump inventory). The
-bridge's `psfile` adds no execution-policy override, so a guest policy that blocks the validator stops the run with
-PowerShell's refusal followed by `guest crash-setting validation failed (passive run: the guest execution policy applies, nothing is bypassed; a refusal shows above)`, and it is not retried through `guest-agent.py`. That suffix is added to every failed passive
-validation, so the cause is the preceding output. A `--require-trigger` run uses `guest-agent.py` for every
-guest call, as before, and `BSOD_DET__GUEST_AGENT__BIN`, when set, replaces the helper for every call.
+For `bridge--host-guest.py`, preflight exports `BSOD_DET__NAMESPACE`, `BSOD_DET__VM__NAME`, `BSOD_DET__POD__NAME` and
+`BSOD_DET__DOMAIN__NAME`. Every guest call goes through the bridge: the agent ping, the read-only crash-settings
+validation and the two fixed checks (guest paths, pre-crash dump inventory). The bridge's `psfile` adds no
+execution-policy override, so a guest policy that blocks the validator stops the run with PowerShell's refusal followed
+by `guest crash-setting validation failed (passive run: the guest execution policy applies, nothing is bypassed; a refusal shows above)`,
+and it is not retried. That suffix is added to every failed validation, so the cause is the preceding output.
 
 **Output**: the `--metadata` file (schema 2): `runId`, `outputDir`, `namespace`, `vm`, `launcherPod`, `domain`, `node`,
 `guestPvc`, `diskName`, `diskTarget`, `memoryDumpPvc`, `snapshotClass`, `storageClass`, `storageProvisioner`, `storageSize`,
@@ -183,8 +178,10 @@ guest call, as before, and `BSOD_DET__GUEST_AGENT__BIN`, when set, replaces the 
 only) and `evidenceMount` (`target`, `source`, `fsType`, `device`, `kind`, `id`). `evidenceMount.target` is the mount point that
 contains the evidence directory, which can be a parent of it.
 
-**Isolated tests**: the preflight cases in `test/test-rhov-reliability.bats` use stubbed `oc`, `virtctl`, `findmnt` and
-guest-agent commands and an inert validator placeholder, and do not contact a cluster or a guest. Most cases run the in-tree
+**Isolated tests**: the preflight cases in `test/test-rhov-reliability.bats` use stubbed `oc`, `virtctl` and `findmnt`
+commands and an inert validator placeholder; the real `bridge--host-guest.py` carries every guest call to the stubbed `oc`,
+which answers only the agent ping, file uploads and the three fixed read-only guest commands. They do not contact a
+cluster or a guest. Most cases run the in-tree
 script, so they also find the checkout's real helpers and `crash-control.json` by name. The discovery and helper cases use a
 temporary app tree of placeholder files. Run them from `apps/bsod-detector` with:
 
@@ -266,38 +263,6 @@ guest-fs--crash-info--<partition>.tgz  (archive members: Windows/System32/winevt
 
 ---
 
-### `guest-agent.py`
-
-**Purpose**: Tunnel PowerShell commands into Windows VM via qemu-guest-agent.
-
-**How it works**:
-```
-guest-agent.py <cmd>
-  → oc exec virt-launcher-pod
-    → virsh qemu-agent-command <domain> '<QMP JSON>'
-      → qemu-guest-agent (Windows)
-        → PowerShell / program execution
-```
-
-**Environment Variables** (re-read at resolve time, not just import time):
-
-| Variable | Purpose |
-|---|---|
-| `BSOD_DET__VM__NAME` | Target VM name |
-| `BSOD_DET__NAMESPACE` | Kubernetes namespace |
-| `BSOD_DET__POD__NAME` | Virt-launcher pod (auto-resolved if unset) |
-| `BSOD_DET__DOMAIN__NAME` | Libvirt domain name (auto-derived as `<ns>_<vm>`) |
-
-**Subcommands**:
-- `ping` — QGA liveness check
-- `exec <program> [args]` — run and wait for output
-- `exec-crash <program> [args]` — run crash command (handles disconnect as success)
-- `psfile <local.ps1> [--companion ...] [-- args]` — upload and run PowerShell script
-- `put <local> <guestpath>` — upload file
-- `get <guestpath> <local>` — download file
-
----
-
 ### `collect-host-signals.sh`
 
 **Purpose**: Parse host-side KVM/Hyper-V crash-correlation signals from pre-captured files.
@@ -343,9 +308,11 @@ guest-agent.py <cmd>
 
 | Mode | Required types |
 |---|---|
-| `intentional-rhov` | screenshot, memory, log, json |
 | `natural-rhov` | screenshot, memory, evtx, log, json, checksums |
 | `rhov-snapshot-recovery` | memory, evtx, json, checksums |
+
+Any other mode, including the former `intentional-rhov`, is recorded as an `unknown summary mode` stage error and fails the
+summary.
 
 **Note**: `dump` is not a required type in these modes. The current extractor does not extract dumps; this policy is not a platform-availability guarantee.
 
@@ -357,18 +324,17 @@ guest-agent.py <cmd>
 
 ---
 
-## Execution Flow (Intentional Crash)
+## Execution Flow (Passive Watch)
 
 ```
-../bsod-pipeline/bsod-runner.sh --mode intentional <crashType>
-  ├─ preflight-rhov.sh --require-trigger
+../bsod-pipeline/bsod-runner.sh [--mode watch]
+  ├─ preflight-rhov.sh
   │    ├─ Evidence directory, run output, VM, storage, RBAC and recovery-image probe checks
-  │    ├─ QGA ping (5 retries)
-  │    ├─ validate-crash-settings.ps1 (read-only) → settings and page file match crash-control.json
-  │    ├─ --require-trigger: C:\Temp\nmf\notmyfaultc64.exe already present (checked only, never staged)
+  │    ├─ QGA ping (5 retries) via bridge--host-guest.py
+  │    ├─ validate-crash-settings.ps1 (read-only, via bridge--host-guest.py) → settings and page file match crash-control.json
+  │    ├─ Read-only guest path check and MEMORY.DMP inventory via bridge--host-guest.py
   │    └─ write recovery-metadata.json
   │
-  ├─ Clear and verify stale guest dumps
   ├─ bsod-watcher.sh (background)
   │    ├─ Ping via bridge--host-guest.py every 5s
   │    ├─ Capture decision after QGA miss threshold plus domain/VMI/pod evidence, or current KubeVirt Panicked event
@@ -385,7 +351,7 @@ guest-agent.py <cmd>
   │    │    └─ EXIT cleanup once (no final summary invocation)
   │    └─ write evidence-summary.json (the VM stays Stopped)
   │
-  ├─ Inject BSOD via guest-agent.py exec-crash notmyfaultc64.exe /crash <type> after watcher readiness
+  ├─ Wait for watcher readiness; nothing is injected
   └─ Require watcher exit 0, an ok evidence-summary.json for this run and a Stopped VM
 ```
 
@@ -450,56 +416,6 @@ Output, when its stage succeeds: `guest-fs--crash-info--<partition>.tgz`. It may
 
 ---
 
-### guest-agent.py
-
-**Purpose**: Tunnel PowerShell commands into Windows VM via QEMU Guest Agent.
-
-#### Key Functions
-
-| Function | Purpose |
-|----------|---------|
-| `_oc()` | Execute OpenShift CLI command, return stdout or empty string |
-| `_resolve_pod()` | Find virt-launcher pod for a given VM in namespace |
-| `resolve_target()` | Auto-detect and populate NS, VM, POD, DOM from cluster; re-reads environment variables |
-| `agent()` | Send QEMU agent command via virsh; return response payload JSON |
-| `guest_exec()` | Execute program in guest; optionally wait for completion |
-| `guest_exec_crash()` | Execute crash program; handle disconnect as success |
-| `guest_put()` | Upload local file to guest (512KB chunks via base64) |
-| `guest_get()` | Download guest file (1MB chunks, seek-based retries); auto-compress large files |
-| `_print_exec_result()` | Output guest command results (stdout, stderr); return exit code |
-| `_psfile_args()` | Parse companion file uploads and PowerShell arguments |
-| `main()` | Parse CLI commands and dispatch to above functions |
-
-#### Subcommands
-
-| Command | Purpose |
-|---------|---------|
-| `ping` | QGA liveness check |
-| `exec <prog> [args]` | Run and wait for output |
-| `exec-crash <prog> [args]` | Run crash command (disconnect = success) |
-| `psfile <script.ps1> [--companion LOCAL GUEST -- args]` | Upload + run PowerShell script |
-| `put <local> <guestpath>` | Upload file |
-| `get <guestpath> <local>` | Download file |
-
-#### Environment Variables
-
-- `BSOD_DET__VM__NAME`: Target VM name
-- `BSOD_DET__NAMESPACE`: Kubernetes namespace
-- `BSOD_DET__POD__NAME`: Virt-launcher pod (auto-resolved)
-- `BSOD_DET__DOMAIN__NAME`: Libvirt domain (derived as `<ns>_<vm>` if unset)
-
-#### Communication Path
-
-```
-guest-agent.py <cmd>
-  → oc exec virt-launcher-pod
-    → virsh qemu-agent-command <domain> '<QMP JSON>'
-      → qemu-guest-agent (Windows)
-        → PowerShell / program execution
-```
-
----
-
 ### reliability.py
 
 **Purpose**: Artifact validation, evidence integrity, and summary generation.
@@ -532,11 +448,10 @@ guest-agent.py <cmd>
 | Mode | Required artifact types |
 |------|------------------------|
 | `natural-rhov` | screenshot, memory, evtx, log, json, checksums |
-| `intentional-rhov` | screenshot, memory, log, json |
 | `rhov-snapshot-recovery` | memory, evtx, json, checksums |
 
-`natural-rhov` and `rhov-snapshot-recovery` also require a valid `events.json` result (its `ok` field must be `true`);
-`intentional-rhov` requires no result file. Screenshots must be PNG; dumps are checked as PAGEDU64 only.
+Both modes also require a valid `events.json` result (its `ok` field must be `true`); any other mode, including the former
+`intentional-rhov`, fails the summary as unknown. Screenshots must be PNG; dumps are checked as PAGEDU64 only.
 
 #### Commands
 

@@ -8,6 +8,9 @@ setup() {
   reliability="$hostDir/reliability.py"
   fixtures="$REPO_ROOT/test/fixtures"
   REAL_PYTHON="$(command -v python3)"
+  # Agent commands bridge--host-guest.py sends during preflight (MakePreflightMocks); extra RunPreflight settings.
+  AGENT_LOG="$BATS_TMPDIR/agent.log"
+  preflightEnvArr=()
   mkdir -p "$BATS_TMPDIR/mockbin"
 }
 
@@ -34,6 +37,12 @@ EOF
 # Default validator JSON accepted by the guest jq checks.
 PREFLIGHT_OK_JSON='{"script":"validate-crash-settings.ps1","action":"validated","ok":true,"matchesRecommended":true,"current":{"AutoReboot":0},"pageFile":{"adequate":true}}'
 
+# MakePreflightMocks: inert stand-ins for every external command preflight runs. The cluster `oc` (oc-cluster) answers
+#   preflight's own calls from the fixtures and exits 92 for anything else. Preflight reaches the guest only through
+#   the real bridge--host-guest.py, whose agent commands (-n NS exec POD -c compute -- virsh qemu-agent-command ...)
+#   the dispatching `oc` logs to AGENT_LOG and answers inertly: only the agent ping, file uploads and preflight's three
+#   fixed read-only guest commands (validator run, path check, dump inventory) get a reply; any other agent command,
+#   and every curl, virsh or kubectl call, is recorded in ${OC_LOG}.blocked and refused.
 MakePreflightMocks() {
   MakePythonAndFindmntMocks
   mkdir -p "$BATS_TMPDIR/guest"
@@ -44,25 +53,7 @@ MakePreflightMocks() {
 [[ "$*" == *'memory-dump get --help'* || "$*" == *'memory-dump download --help'* ]] && exit 0
 exit 90
 EOF
-  # Inert guest-agent stand-in: logs the target variables preflight exports with each call.
-  cat > "$BATS_TMPDIR/mockbin/guest-agent" <<'EOF'
-#!/usr/bin/env bash
-printf '%s|%s|%s|%s|%s\n' "${BSOD_DET__NAMESPACE:-}" "${BSOD_DET__VM__NAME:-}" "${BSOD_DET__POD__NAME:-}" \
-  "${BSOD_DET__DOMAIN__NAME:-}" "$*" >> "$GA_LOG"
-case "$1" in
-  ping) exit 0 ;;
-  psfile)
-    if [[ -n "${CFG_JSON:-}" ]]; then printf '%s\n' "$CFG_JSON"
-    else printf '%s\n' "$PREFLIGHT_OK_JSON"
-    fi ;;
-  exec)
-    if [[ "$*" == *MEMORY.DMP* ]]; then echo '[]'
-    else printf '{"windows":true,"dumpParent":true,"notMyFault":%s}\n' "${GUEST_NMF:-true}"
-    fi ;;
-  *) exit 91 ;;
-esac
-EOF
-  cat > "$BATS_TMPDIR/mockbin/oc" <<'EOF'
+  cat > "$BATS_TMPDIR/mockbin/oc-cluster" <<'EOF'
 #!/usr/bin/env bash
 [[ "${1:-}" == --request-timeout=* ]] && shift
 printf '%s\n' "$*" >> "$OC_LOG"
@@ -94,17 +85,76 @@ case "$1 $2" in
     fi ;;
 esac
 EOF
-  chmod +x "$BATS_TMPDIR/mockbin/virtctl" "$BATS_TMPDIR/mockbin/guest-agent" "$BATS_TMPDIR/mockbin/oc"
+  cat > "$BATS_TMPDIR/mockbin/oc" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1 $3 $5 $6 $7 $8 $9" != '-n exec -c compute -- virsh qemu-agent-command' ]]; then exec "${0%/*}/oc-cluster" "$@"; fi
+printf '%s\n' "$*" >> "${AGENT_LOG}"
+typeset qmp="${!#}" arguments='' out=''
+case "$(jq -r .execute <<<"${qmp}")" in
+  (guest-ping) echo '{"return":{}}';;
+  (guest-file-open) echo '{"return":1000}';;
+  (guest-file-write) echo '{"return":{"count":1,"eof":false}}';;
+  (guest-file-close) echo '{"return":{}}';;
+  (guest-exec)
+    arguments="$(jq -c .arguments <<<"${qmp}")"
+    case "${arguments}" in
+      (*'"-File"'*) echo validator;;
+      (*dumpParent=*) echo paths;;
+      (*MEMORY.DMP*) echo inventory;;
+      (*) printf 'agent %s\n' "${arguments}" >> "${OC_LOG}.blocked"; echo 'unexpected guest command' >&2; exit 93;;
+    esac > "${AGENT_LOG}.last"
+    echo '{"return":{"pid":4242}}';;
+  (guest-exec-status)
+    case "$(<"${AGENT_LOG}.last")" in
+      (validator)
+        if [[ -n "${PSFILE_EXIT:-}" ]]; then
+          # A guest execution policy that blocks the script: PowerShell's error on stderr and its exit code, no output.
+          jq -cn --argjson code "${PSFILE_EXIT}" --arg err "$(printf '%s' 'validate-crash-settings.ps1 cannot be loaded because running scripts is disabled on this system.' | base64 -w0)" \
+            '{return:{exited:true,exitcode:$code,"err-data":$err}}'
+          exit 0
+        fi
+        out="${CFG_JSON:-${PREFLIGHT_OK_JSON}}";;
+      (paths) out='{"windows":true,"dumpParent":true}';;
+      (inventory) out='[]';;
+    esac
+    jq -cn --arg out "$(printf '%s' "${out}" | base64 -w0)" '{return:{exited:true,exitcode:0,"out-data":$out}}';;
+  (*) printf 'agent %s\n' "${qmp}" >> "${OC_LOG}.blocked"; echo "unexpected agent command: ${qmp}" >&2; exit 93;;
+esac
+EOF
+  typeset tool=''
+  for tool in curl virsh kubectl; do
+    printf '#!/usr/bin/env bash\necho "blocked: %s $*" >> "${OC_LOG}.blocked"\nexit 97\n' "${tool}" > "$BATS_TMPDIR/mockbin/${tool}"
+  done
+  chmod +x "$BATS_TMPDIR/mockbin/"{virtctl,oc-cluster,oc,curl,virsh,kubectl}
 }
 
-# Isolated app tree for name-based discovery: the real preflight-rhov.sh and reliability.py are linked
-# in, every other input is an inert placeholder, so cases do not depend on which files the checkout has.
+# AssertPassiveGuestCalls: preflight reached the guest only through bridge--host-guest.py, on the launcher Pod (compute
+#   container) and <ns>_<vm> domain it exports: the agent ping, the validator and crash-control.json upload, the
+#   validator run under the guest's own execution policy, and the fixed read-only path and dump-inventory checks, with
+#   nothing refused by the mocks.
+AssertPassiveGuestCalls() {
+  typeset agentCall='^-n fixture-ns exec virt-launcher-fixture-vm-current -c compute -- '
+  agentCall+='virsh qemu-agent-command --timeout [0-9]+ fixture-ns_fixture-vm \{"execute": "guest-'
+  [ ! -e "${OC_LOG}.blocked" ]
+  [ "$(grep -cvE "${agentCall}" "${AGENT_LOG}" || true)" -eq 0 ]
+  grep -qF -- '--timeout 10 fixture-ns_fixture-vm {"execute": "guest-ping"}' "${AGENT_LOG}"
+  grep -qF '"path": "C:\\Windows\\Temp\\validate-crash-settings.ps1", "mode": "wb"' "${AGENT_LOG}"
+  grep -qF '"path": "C:\\Windows\\Temp\\crash-control.json", "mode": "wb"' "${AGENT_LOG}"
+  grep -qF '"arg": ["-NoProfile", "-File", "C:\\Windows\\Temp\\validate-crash-settings.ps1", "-dataFile", "C:\\Windows\\Temp\\crash-control.json"]' "${AGENT_LOG}"
+  [ "$(grep -ci 'executionpolicy' "${AGENT_LOG}" || true)" -eq 0 ]
+  # Exactly the three fixed guest commands; the mock refuses any other.
+  [ "$(grep -c '"execute": "guest-exec"' "${AGENT_LOG}")" -eq 3 ]
+  grep -q 'dumpParent=' "${AGENT_LOG}"; grep -q 'MEMORY.DMP' "${AGENT_LOG}"
+}
+
+# Isolated app tree for name-based discovery: the real preflight-rhov.sh, reliability.py and bridge--host-guest.py are
+# linked in, every other input is an inert placeholder, so cases do not depend on which files the checkout has.
 MakePreflightTree() {
   local srcRoot="$BATS_TMPDIR/app/src" item
   mkdir -p "$srcRoot/scripts/guest" "$srcRoot/scripts/host" "$srcRoot/data"
   ln -s "$hostDir/preflight-rhov.sh" "$srcRoot/scripts/host/preflight-rhov.sh"
   ln -s "$reliability" "$srcRoot/scripts/host/reliability.py"
-  : > "$srcRoot/scripts/host/guest-agent.py"
+  ln -s "$hostDir/bridge--host-guest.py" "$srcRoot/scripts/host/bridge--host-guest.py"
   for item in extract--guest-os--crash-info.sh collect-host-signals.sh; do
     printf '#!/usr/bin/env bash\nexit 0\n' > "$srcRoot/scripts/host/$item"; chmod +x "$srcRoot/scripts/host/$item"
   done
@@ -120,32 +170,31 @@ FIXTURE_IMAGE='registry.test/recovery:latest@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaa
 # empty: discover by name), configureDumpsOverride, preflightOut (default: a pre-created
 # $EVIDENCE_ROOT/<run ID>, as bsod-runner.sh and bsod-watcher.sh create it), minFreeGiB,
 # recoveryImage (default: FIXTURE_IMAGE; empty: no --recovery-image flag), recoveryImageEnv
-# (BSOD_DET__RECOVERY__IMAGE), preflightRunId (default: fixture-run-001), requireTrigger (default 1:
-# pass --require-trigger) and GUEST_NMF (default true: the guest reports a provisioned NotMyFault).
+# (BSOD_DET__RECOVERY__IMAGE), preflightRunId (default: fixture-run-001), preflightEnvArr (extra NAME=value
+# settings) and preflightExtraArr (extra arguments). Preflight runs in a cleared environment (no cluster credentials)
+# with the MakePreflightMocks stand-ins first on PATH, so every guest call goes through the real bridge to the inert
+# agent replies.
 RunPreflight() {
   local runId="${preflightRunId:-fixture-run-001}"
-  local -a triggerArr=(--require-trigger)
-  [[ "${requireTrigger:-1}" == 1 ]] || triggerArr=()
   local -a imageArgArr=(--recovery-image "${recoveryImage-$FIXTURE_IMAGE}")
   [[ -n "${recoveryImage-$FIXTURE_IMAGE}" ]] || imageArgArr=()
   local out="${preflightOut:-$EVIDENCE_ROOT/$runId}"
   [[ -n "${preflightOut:-}" ]] || mkdir -p "$out"
-  run env PATH="$BATS_TMPDIR/mockbin:$PATH" REAL_PYTHON="$REAL_PYTHON" EVIDENCE_ROOT="$EVIDENCE_ROOT" \
-    FIXTURE_DIR="$fixtures" OC_LOG="$OC_LOG" CFG_JSON="${CFG_JSON:-}" PREFLIGHT_OK_JSON="$PREFLIGHT_OK_JSON" \
+  run env -i PATH="$BATS_TMPDIR/mockbin:$PATH" HOME="$BATS_TMPDIR" TMPDIR="$BATS_TMPDIR" KUBECONFIG=/dev/null \
+    REAL_PYTHON="$REAL_PYTHON" EVIDENCE_ROOT="$EVIDENCE_ROOT" FIXTURE_DIR="$fixtures" OC_LOG="$OC_LOG" \
+    AGENT_LOG="$AGENT_LOG" CFG_JSON="${CFG_JSON:-}" PREFLIGHT_OK_JSON="$PREFLIGHT_OK_JSON" \
     PROBE_PHASE="${PROBE_PHASE:-}" HANG_VM_GET="${HANG_VM_GET:-0}" \
     MOUNT_TARGET="${MOUNT_TARGET:-}" MOUNT_SOURCE="${MOUNT_SOURCE:-}" MOUNT_FSTYPE="${MOUNT_FSTYPE:-}" \
     MOUNT_AVAIL="${MOUNT_AVAIL:-}" FINDMNT_LOG="$BATS_TMPDIR/findmnt.log" VIRTCTL_LOG="$BATS_TMPDIR/virtctl.log" \
-    GA_LOG="$BATS_TMPDIR/guest-agent.log" APPLY_LOG="$BATS_TMPDIR/apply.log" CAN_I_DENY="${CAN_I_DENY:-}" \
-    GUEST_NMF="${GUEST_NMF:-true}" \
-    BSOD_DET__GUEST_AGENT__BIN="$BATS_TMPDIR/mockbin/guest-agent" \
+    APPLY_LOG="$BATS_TMPDIR/apply.log" CAN_I_DENY="${CAN_I_DENY:-}" \
     BSOD_DET__VALIDATE__CRASH_SETTINGS="${validatorOverride-$BATS_TMPDIR/guest/validate-crash-settings.ps1}" \
     BSOD_DET__CONFIGURE__DUMPS="${configureDumpsOverride:-}" BSOD_DET__EVIDENCE__MIN_FREE_GIB="${minFreeGiB:-}" \
-    BSOD_DET__RECOVERY__IMAGE="${recoveryImageEnv:-}" \
+    BSOD_DET__RECOVERY__IMAGE="${recoveryImageEnv:-}" "${preflightEnvArr[@]}" \
     bash "${preflightBin:-$hostDir/preflight-rhov.sh}" --ns fixture-ns --vm fixture-vm --out "$out" \
       --metadata "$out/recovery-metadata.json" --run-id "$runId" \
       --evidence-mount "$EVIDENCE_ROOT" --evidence-volume-kind pvc --evidence-storage-id fixture-evidence-pvc \
       --snap-class fixture-snapshot-class \
-      "${imageArgArr[@]}" --memory-dump-pvc fixture-memory "${triggerArr[@]}" "${preflightExtraArr[@]}"
+      "${imageArgArr[@]}" --memory-dump-pvc fixture-memory "${preflightExtraArr[@]}"
 }
 
 @test 'preflight proves mount identity, recovery probe, validator, and disk-to-PVC mapping' {
@@ -172,27 +221,38 @@ RunPreflight() {
   jq -se 'map(select(.kind == "Pod")) | length == 1 and (.[0].spec.automountServiceAccountToken == false) and
     (.[0].spec.containers[0].securityContext | .runAsNonRoot == true and .seccompProfile.type == "RuntimeDefault" and
      .allowPrivilegeEscalation == false and .readOnlyRootFilesystem == true and .capabilities.drop == ["ALL"])' "$BATS_TMPDIR/apply.log"
-  # guest-agent.py receives the namespace, VM, launcher Pod and domain it reads.
-  grep -qx 'fixture-ns|fixture-vm|virt-launcher-fixture-vm-current|fixture-ns_fixture-vm|ping' "$BATS_TMPDIR/guest-agent.log"
-  grep -q "|psfile $BATS_TMPDIR/guest/validate-crash-settings.ps1 .* -dataFile C:.Windows.Temp.crash-control.json\$" "$BATS_TMPDIR/guest-agent.log"
+  AssertPassiveGuestCalls
 }
 
-@test 'preflight --require-trigger only checks that NotMyFault is already provisioned and never stages it' {
+@test 'preflight is passive only: a retired --require-trigger or BSOD_DET__GUEST_AGENT__BIN stops it before any call' {
   export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
-  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
-  GUEST_NMF=false RunPreflight
-  [ "$status" -ne 0 ]; [[ "$output" == *'reviewed NotMyFault binary is missing'* ]]
-  [ ! -e "$EVIDENCE_ROOT/fixture-run-001/recovery-metadata.json" ]
-  # A watch run (no --require-trigger) does not check for NotMyFault.
-  rm -rf "$EVIDENCE_ROOT/fixture-run-001"
-  GUEST_NMF=false requireTrigger=0 RunPreflight
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks
+  # Not created in advance, so a refusal must leave the evidence root untouched.
+  preflightOut="$EVIDENCE_ROOT/fixture-run-001"
+  typeset item='' message=''
+  # <argument>|<NAME=value>|<error after "preflight-rhov: ERROR: ">
+  typeset -a caseArr=(
+    '--require-trigger||[args] --require-trigger was retired with the intentional crash mode'
+    "|BSOD_DET__GUEST_AGENT__BIN=$hostDir/bridge--host-guest.py|[args] BSOD_DET__GUEST_AGENT__BIN was retired"
+    '--bogus||[args] unknown argument: --bogus'
+  )
+  for item in "${caseArr[@]}"; do
+    preflightExtraArr=(); preflightEnvArr=()
+    [ -z "${item%%|*}" ] || preflightExtraArr=("${item%%|*}")
+    item="${item#*|}"; message="${item#*|}"
+    [ -z "${item%%|*}" ] || preflightEnvArr=("${item%%|*}")
+    RunPreflight
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"preflight-rhov: ERROR: $message"* ]]
+    # Refused while the arguments are read: no tool, cluster, guest or file system call and nothing created.
+    [ ! -e "$OC_LOG" ]; [ ! -e "$AGENT_LOG" ]; [ ! -e "$BATS_TMPDIR/virtctl.log" ]; [ ! -e "$BATS_TMPDIR/findmnt.log" ]
+    [ ! -e "$preflightOut" ]; [ ! -e "${OC_LOG}.blocked" ]
+  done
+  # An empty BSOD_DET__GUEST_AGENT__BIN counts as unset: the passive run passes, through the bridge only.
+  preflightExtraArr=(); preflightEnvArr=(BSOD_DET__GUEST_AGENT__BIN=)
+  RunPreflight
   [ "$status" -eq 0 ]
-  # Both runs probe exactly the operator-provisioned path, with Test-Path only.
-  typeset probe="notMyFault=(Test-Path 'C:\\Temp\\nmf\\notmyfaultc64.exe')"
-  [ "$(grep -cF -- "$probe" "$BATS_TMPDIR/guest-agent.log")" -eq 2 ]
-  # Neither run asks the read-only validator to stage, download or install anything.
-  [ "$(grep -c '|psfile ' "$BATS_TMPDIR/guest-agent.log")" -eq 2 ]
-  [ "$(grep -ciE 'stage|download|install' "$BATS_TMPDIR/guest-agent.log" || true)" -eq 0 ]
+  AssertPassiveGuestCalls
 }
 
 @test 'guest validator is read-only: no download, staging, registry write or reboot code' {
@@ -200,12 +260,21 @@ RunPreflight() {
   [ -r "$validator" ]
   [ ! -e "$REPO_ROOT/src/scripts/guest/configure-dumps.ps1" ]
   # PowerShell names are case-insensitive, so the guard is too.
-  typeset pattern='stageNotMyFault|sysinternals|HttpWebRequest|WebClient|Invoke-WebRequest|Invoke-RestMethod|'
+  typeset pattern='sysinternals|HttpWebRequest|WebClient|Invoke-WebRequest|Invoke-RestMethod|'
   pattern+='Start-BitsTransfer|Expand-Archive|Set-Item|New-Item|Remove-Item|Copy-Item|Move-Item|Rename-Item|'
   pattern+='Set-Content|Add-Content|Out-File|Set-CimInstance|Invoke-CimMethod|Set-WmiInstance|Invoke-WmiMethod|'
   pattern+='fsutil|reg add|\.SetValue\(|Restart-Computer|Stop-Computer|shutdown|Start-Process|Invoke-Expression|msiexec'
   [ "$(grep -ciE "$pattern" "$validator" || true)" -eq 0 ]
-  [ "$(grep -c -- '-stageNotMyFault' "$hostDir/preflight-rhov.sh" || true)" -eq 0 ]
+}
+
+@test 'source contracts: the retired intentional mode leaves no crash tool, crash command or guest helper' {
+  typeset scrDir="$REPO_ROOT/src/scripts"
+  [ ! -e "$hostDir/guest-agent.py" ]
+  typeset -a shippedArr=("$scrDir/bsod-pipeline/bsod-runner.sh" "$hostDir/preflight-rhov.sh" "$hostDir/bsod-watcher.sh"
+    "$hostDir/bridge--host-guest.py" "$hostDir/reliability.py" "$scrDir/guest/validate-crash-settings.ps1")
+  [ "$(cat "${shippedArr[@]}" | grep -ciE 'notmyfault|exec-crash|guest-agent\.py|intentional-rhov' || true)" -eq 0 ]
+  # The runner sends no guest command of its own; the watcher and preflight reach the guest through the bridge.
+  [ "$(grep -ci 'powershell' "$scrDir/bsod-pipeline/bsod-runner.sh" || true)" -eq 0 ]
 }
 
 @test 'preflight rejects ephemeral evidence storage, bad validator JSON, wrong disk, and failed probe' {
@@ -272,12 +341,12 @@ RunPreflight() {
     [ "$status" -ne 0 ]
     [[ "$output" == *"[config] --recovery-image or BSOD_DET__RECOVERY__IMAGE must be digest-pinned as IMAGE[:TAG]@sha256:<64 hex digits>, got: ${recoveryImage:-<empty>}"* ]]
     [ ! -e "$OC_LOG" ]; [ ! -e "$BATS_TMPDIR/virtctl.log" ]; [ ! -e "$BATS_TMPDIR/findmnt.log" ]
-    [ ! -e "$BATS_TMPDIR/guest-agent.log" ]; [ ! -e "$preflightOut" ]
+    [ ! -e "$AGENT_LOG" ]; [ ! -e "$preflightOut" ]
   done
   # The shape bsod-runner.sh passes after resolving its default image (tag plus digest; a synthetic digest here) with a run
   # ID in its format reaches the probe Pod and the metadata unchanged, next to the fields the runner and bsod-watcher.sh read.
   recoveryImage="quay.io/konveyor/oadp-vmfr-access:latest@${digest}"
-  preflightRunId=20261208T101500Z-intentional-4242-17; preflightOut="$EVIDENCE_ROOT/$preflightRunId"; mkdir "$preflightOut"
+  preflightRunId=20261208T101500Z-watch-4242-17; preflightOut="$EVIDENCE_ROOT/$preflightRunId"; mkdir "$preflightOut"
   RunPreflight
   [ "$status" -eq 0 ]
   jq -e --arg image "$recoveryImage" --arg run "$preflightRunId" --arg out "$(realpath "$preflightOut")" \
@@ -326,16 +395,20 @@ RunPreflight() {
   mv "$srcRoot/data/crash-control.json" "$srcRoot/scripts/guest/"
   RunPreflight
   [ "$status" -eq 0 ]
-  grep -q '|psfile [^ ]*/src/scripts/bsod-pipeline/validate-crash-settings.ps1 --companion [^ ]*/src/scripts/guest/crash-control.json ' "$BATS_TMPDIR/guest-agent.log"
+  # The traced bridge call names the files found; the bridge uploads them under their fixed guest names.
+  local psfileRe='bridge--host-guest\.py psfile [^ ]*/src/scripts/bsod-pipeline/validate-crash-settings\.ps1 '
+  psfileRe+='--companion [^ ]*/src/scripts/guest/crash-control\.json '
+  grep -qE "$psfileRe" <<< "$output"
+  AssertPassiveGuestCalls
   # Without the companion validator (PR #8) preflight stops before the cluster or the guest is contacted.
-  rm -rf "$EVIDENCE_ROOT/fixture-run-001" "$OC_LOG" "$BATS_TMPDIR/guest-agent.log"
+  rm -rf "$EVIDENCE_ROOT/fixture-run-001" "$OC_LOG" "$AGENT_LOG"
   mv "$srcRoot/scripts/bsod-pipeline/validate-crash-settings.ps1" "$srcRoot/scripts/guest/configure-dumps.ps1"
   RunPreflight
   [ "$status" -ne 0 ]; [[ "$output" == *'required file not found under guest/host/bsod-pipeline/data: validate-crash-settings.ps1'* ]]
-  [ ! -e "$OC_LOG" ]; [ ! -e "$BATS_TMPDIR/guest-agent.log" ]
+  [ ! -e "$OC_LOG" ]; [ ! -e "$AGENT_LOG" ]
   configureDumpsOverride="$srcRoot/scripts/guest/configure-dumps.ps1"; RunPreflight
   [ "$status" -ne 0 ]; [[ "$output" == *'the guest validator must be validate-crash-settings.ps1'* ]]
-  [ ! -e "$OC_LOG" ]; [ ! -e "$BATS_TMPDIR/guest-agent.log" ]
+  [ ! -e "$OC_LOG" ]; [ ! -e "$AGENT_LOG" ]
   run bash "$preflightBin" --help
   [ "$status" -eq 0 ]; [[ "$output" == *'usage: preflight-rhov.sh '* ]]
   unset configureDumpsOverride; : > "$srcRoot/scripts/guest/validate-crash-settings.ps1"
@@ -369,13 +442,13 @@ RunPreflight() {
   if grep -F 'pods/portforward' "$OC_LOG"; then false; fi
   [ "$(grep -nxF "$check" "$OC_LOG" | cut -d: -f1)" -lt "$(grep -n '^apply -f' "$OC_LOG" | head -1 | cut -d: -f1)" ]
   # Denied: preflight stops in the rbac phase, naming the subresource and namespace; no probe Pod, no guest call.
-  rm -rf "$EVIDENCE_ROOT/fixture-run-001" "$OC_LOG" "$BATS_TMPDIR/apply.log" "$BATS_TMPDIR/guest-agent.log"
+  rm -rf "$EVIDENCE_ROOT/fixture-run-001" "$OC_LOG" "$BATS_TMPDIR/apply.log" "$AGENT_LOG"
   CAN_I_DENY='--subresource=portforward'; RunPreflight
   [ "$status" -ne 0 ]
   [[ "$output" == *'[rbac] RBAC denies '*create*' on the pods/portforward subresource in namespace fixture-ns (needed by virtctl vmexport download --port-forward)'* ]]
   grep -qxF "$check" "$OC_LOG"
   if grep -E '^(apply -f|get pod bsod-probe-)' "$OC_LOG"; then false; fi
-  [ ! -e "$BATS_TMPDIR/apply.log" ]; [ ! -e "$BATS_TMPDIR/guest-agent.log" ]
+  [ ! -e "$BATS_TMPDIR/apply.log" ]; [ ! -e "$AGENT_LOG" ]
 }
 
 @test 'preflight remote-command failure is actionable and bounded' {
@@ -536,8 +609,8 @@ WriteElfMemoryFixture() {
   [ ! -e "$EVIDENCE_ROOT/fixture-recovery-001/stage-errors.jsonl" ]
 }
 
-# bridge--host-guest.py (run by bsod-watcher.sh; guest-agent.py stays for its other callers). Reachable: only an inert,
-#   logging `oc` stand-in that answers agent commands with the inline replies below, and virsh/virtctl/kubectl/curl
+# bridge--host-guest.py on its own (run by bsod-watcher.sh and preflight-rhov.sh). Reachable: only an inert, logging
+#   `oc` stand-in that answers agent commands with the inline replies below, and virsh/virtctl/kubectl/curl
 #   stubs that exit 97. Anything else is recorded and refused.
 MakeBridgeMocks() {
   typeset -g bridgeLog="${BATS_TMPDIR}/bridge-oc.log" blockedLog="${BATS_TMPDIR}/blocked.log"
@@ -620,60 +693,13 @@ RunBridge() { RunBridgeEnv "${bridgeEnvArr[@]}" "${hostDir}/bridge--host-guest.p
   [ ! -e "${blockedLog}" ]
 }
 
-# MakeBridgeAgentMocks: the preflight mocks plus a real python3 (import checks stubbed) and an oc that gives inert
-#   replies to bridge agent commands (-n NS exec POD -c compute -- virsh qemu-agent-command ...), logging them to
-#   AGENT_LOG; curl, virsh and kubectl are blocked.
-MakeBridgeAgentMocks() {
-  MakePreflightMocks
-  # Preflight's import checks are stubbed; every other python3 call (including the bridge) runs for real.
-  cat > "${BATS_TMPDIR}/mockbin/python3" <<'EOF'
-#!/usr/bin/env bash
-if [[ "${1:-}" == -c && ( "${2:-}" == 'import Evtx.Evtx' || "${2:-}" == 'import volatility3' ) ]]; then exit 0; fi
-exec "$REAL_PYTHON" "$@"
-EOF
-  # The cluster mock keeps answering preflight's own oc calls (exit 92 when unknown); only bridge agent commands
-  #   (-n NS exec POD -c compute -- virsh qemu-agent-command ...) get inert replies here.
-  mv "${BATS_TMPDIR}/mockbin/oc" "${BATS_TMPDIR}/mockbin/oc-cluster"
-  cat > "${BATS_TMPDIR}/mockbin/oc" <<'EOF'
-#!/usr/bin/env bash
-if [[ "$1 $3 $5 $6 $7 $8 $9" != '-n exec -c compute -- virsh qemu-agent-command' ]]; then exec "${0%/*}/oc-cluster" "$@"; fi
-printf '%s\n' "$*" >> "${AGENT_LOG}"
-typeset qmp="${!#}"
-case "$(jq -r .execute <<<"${qmp}")" in
-  (guest-ping) echo '{"return":{}}';;
-  (guest-file-open) echo '{"return":1000}';;
-  (guest-file-write) echo '{"return":{"count":1,"eof":false}}';;
-  (guest-file-close) echo '{"return":{}}';;
-  (guest-exec) jq -c .arguments <<<"${qmp}" > "${AGENT_LOG}.last"; echo '{"return":{"pid":4242}}';;
-  (guest-exec-status)
-    typeset out='{"windows":true,"dumpParent":true,"notMyFault":false}'
-    if grep -q -- '"-File"' "${AGENT_LOG}.last" && [[ -n "${PSFILE_EXIT:-}" ]]; then
-      # A guest execution policy that blocks the script: PowerShell's error on stderr and its exit code, no output.
-      jq -cn --argjson code "${PSFILE_EXIT}" --arg err "$(printf '%s' 'validate-crash-settings.ps1 cannot be loaded because running scripts is disabled on this system.' | base64 -w0)" \
-        '{return:{exited:true,exitcode:$code,"err-data":$err}}'
-      exit 0
-    elif grep -q -- '"-File"' "${AGENT_LOG}.last"; then
-      out='{"script":"validate-crash-settings.ps1","action":"validated","ok":true,"matchesRecommended":true,"current":{"AutoReboot":0},"pageFile":{"adequate":true}}'
-    elif grep -q 'MEMORY.DMP' "${AGENT_LOG}.last"; then out='[]'
-    fi
-    jq -cn --arg out "$(printf '%s' "${out}" | base64 -w0)" '{return:{exited:true,exitcode:0,"out-data":$out}}';;
-  (*) echo "unexpected agent command: ${qmp}" >&2; exit 93;;
-esac
-EOF
-  typeset tool=''
-  for tool in curl virsh kubectl; do
-    printf '#!/usr/bin/env bash\necho "blocked: %s $*" >> "${OC_LOG}.blocked"\nexit 97\n' "${tool}" > "${BATS_TMPDIR}/mockbin/${tool}"
-  done
-  chmod +x "${BATS_TMPDIR}/mockbin/"{python3,oc,curl,virsh,kubectl}
-}
-
-# RunStubPassivePreflight [VAR=value...]: a passive preflight (no --require-trigger, no BSOD_DET__GUEST_AGENT__BIN) from
-#   the isolated MakePreflightTree app, in a cleared environment with the MakeBridgeAgentMocks mocks first on PATH. An
-#   inherited BSOD_DET__NS for another namespace must not redirect the bridge.
+# RunStubPassivePreflight [VAR=value...]: preflight from the isolated MakePreflightTree app, in a cleared environment
+#   with the MakePreflightMocks stand-ins first on PATH. An inherited BSOD_DET__NS for another namespace must not
+#   redirect the bridge.
 RunStubPassivePreflight() {
   run env -i PATH="${BATS_TMPDIR}/mockbin:${PATH}" HOME="${BATS_TMPDIR}" TMPDIR="${BATS_TMPDIR}" KUBECONFIG=/dev/null \
     REAL_PYTHON="${REAL_PYTHON}" EVIDENCE_ROOT="${EVIDENCE_ROOT}" FIXTURE_DIR="${fixtures}" OC_LOG="${OC_LOG}" AGENT_LOG="${AGENT_LOG}" \
-    APPLY_LOG="${BATS_TMPDIR}/apply.log" GA_LOG="${BATS_TMPDIR}/guest-agent.log" BSOD_DET__NS=other-ns "$@" \
+    PREFLIGHT_OK_JSON="${PREFLIGHT_OK_JSON}" APPLY_LOG="${BATS_TMPDIR}/apply.log" BSOD_DET__NS=other-ns "$@" \
     bash "${preflightBin}" --ns fixture-ns --vm fixture-vm --out "${EVIDENCE_ROOT}/fixture-run-001" \
       --metadata "${EVIDENCE_ROOT}/fixture-run-001/recovery-metadata.json" --run-id fixture-run-001 \
       --evidence-mount "${EVIDENCE_ROOT}" --evidence-volume-kind pvc --evidence-storage-id fixture-evidence-pvc \
@@ -681,66 +707,18 @@ RunStubPassivePreflight() {
       --memory-dump-pvc fixture-memory
 }
 
-@test 'preflight-rhov.sh as shipped runs bridge--host-guest through BSOD_DET__GUEST_AGENT__BIN for ping, psfile and exec' {
-  export EVIDENCE_ROOT="${BATS_TMPDIR}/evidence" OC_LOG="${BATS_TMPDIR}/oc.log" AGENT_LOG="${BATS_TMPDIR}/agent.log"
+@test 'preflight finds bridge--host-guest by name and sends every guest call through it' {
+  export EVIDENCE_ROOT="${BATS_TMPDIR}/evidence" OC_LOG="${BATS_TMPDIR}/oc.log"
   mkdir -p "${EVIDENCE_ROOT}/fixture-run-001"; echo fixture-evidence-pvc > "${EVIDENCE_ROOT}/.bsod-storage-identity"
-  MakeBridgeAgentMocks
-  run env -i PATH="${BATS_TMPDIR}/mockbin:${PATH}" HOME="${BATS_TMPDIR}" TMPDIR="${BATS_TMPDIR}" KUBECONFIG=/dev/null \
-    REAL_PYTHON="${REAL_PYTHON}" EVIDENCE_ROOT="${EVIDENCE_ROOT}" FIXTURE_DIR="${fixtures}" OC_LOG="${OC_LOG}" AGENT_LOG="${AGENT_LOG}" \
-    APPLY_LOG="${BATS_TMPDIR}/apply.log" BSOD_DET__GUEST_AGENT__BIN="${hostDir}/bridge--host-guest.py" \
-    bash "${hostDir}/preflight-rhov.sh" --ns fixture-ns --vm fixture-vm --out "${EVIDENCE_ROOT}/fixture-run-001" \
-      --metadata "${EVIDENCE_ROOT}/fixture-run-001/recovery-metadata.json" --run-id fixture-run-001 \
-      --evidence-mount "${EVIDENCE_ROOT}" --evidence-volume-kind pvc --evidence-storage-id fixture-evidence-pvc \
-      --snap-class fixture-snapshot-class --recovery-image registry.test/recovery@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-      --memory-dump-pvc fixture-memory
-  [ "${status}" -eq 0 ]
-  [ "$(jq -r .launcherPod "${EVIDENCE_ROOT}/fixture-run-001/recovery-metadata.json")" = virt-launcher-fixture-vm-current ]
-  [ ! -e "${OC_LOG}.blocked" ]
-  # Every agent command targets preflight's exported launcher Pod (compute container) and <ns>_<vm> domain.
-  typeset agentCall='^-n fixture-ns exec virt-launcher-fixture-vm-current -c compute -- '
-  agentCall+='virsh qemu-agent-command --timeout [0-9]+ fixture-ns_fixture-vm \{"execute": "guest-'
-  [ "$(grep -cvE "${agentCall}" "${AGENT_LOG}" || true)" -eq 0 ]
-  grep -qF -- '--timeout 10 fixture-ns_fixture-vm {"execute": "guest-ping"}' "${AGENT_LOG}"
-  grep -qF '"path": "C:\\Windows\\Temp\\validate-crash-settings.ps1", "mode": "wb"' "${AGENT_LOG}"
-  grep -qF '"path": "C:\\Windows\\Temp\\crash-control.json", "mode": "wb"' "${AGENT_LOG}"
-  # The guest's configured execution policy applies: the bridge adds no -ExecutionPolicy.
-  grep -qF '"arg": ["-NoProfile", "-File", "C:\\Windows\\Temp\\validate-crash-settings.ps1", "-dataFile", "C:\\Windows\\Temp\\crash-control.json"]' "${AGENT_LOG}"
-  [ "$(grep -ci 'executionpolicy' "${AGENT_LOG}" || true)" -eq 0 ]
-}
-
-@test 'a passive preflight sends every guest call through bridge--host-guest and needs no guest-agent.py' {
-  export EVIDENCE_ROOT="${BATS_TMPDIR}/evidence" OC_LOG="${BATS_TMPDIR}/oc.log" AGENT_LOG="${BATS_TMPDIR}/agent.log"
-  mkdir -p "${EVIDENCE_ROOT}/fixture-run-001"; echo fixture-evidence-pvc > "${EVIDENCE_ROOT}/.bsod-storage-identity"
-  MakeBridgeAgentMocks
+  MakePreflightMocks
   MakePreflightTree
-  # The real bridge, and no guest-agent.py at all: a passive run must not need it.
-  ln -s "${hostDir}/bridge--host-guest.py" "${BATS_TMPDIR}/app/src/scripts/host/bridge--host-guest.py"
-  rm "${BATS_TMPDIR}/app/src/scripts/host/guest-agent.py"
   RunStubPassivePreflight
   [ "${status}" -eq 0 ]
-  [ ! -e "${OC_LOG}.blocked" ]
-  # Every agent command targets the exported launcher Pod (compute container) and <ns>_<vm> domain: the ping, the
-  #   validator upload and run, and the two fixed exec checks.
-  typeset agentCall='^-n fixture-ns exec virt-launcher-fixture-vm-current -c compute -- '
-  agentCall+='virsh qemu-agent-command --timeout [0-9]+ fixture-ns_fixture-vm \{"execute": "guest-'
-  [ "$(grep -cvE "${agentCall}" "${AGENT_LOG}" || true)" -eq 0 ]
-  grep -qF -- '--timeout 10 fixture-ns_fixture-vm {"execute": "guest-ping"}' "${AGENT_LOG}"
-  grep -qF '"path": "C:\\Windows\\Temp\\validate-crash-settings.ps1", "mode": "wb"' "${AGENT_LOG}"
-  grep -qF '"path": "C:\\Windows\\Temp\\crash-control.json", "mode": "wb"' "${AGENT_LOG}"
-  grep -qF '"arg": ["-NoProfile", "-File", "C:\\Windows\\Temp\\validate-crash-settings.ps1", "-dataFile", "C:\\Windows\\Temp\\crash-control.json"]' "${AGENT_LOG}"
-  [ "$(grep -ci 'executionpolicy' "${AGENT_LOG}" || true)" -eq 0 ]
-  [ "$(grep -c '"execute": "guest-exec"' "${AGENT_LOG}")" -eq 3 ]
-  grep -q 'dumpParent=' "${AGENT_LOG}"; grep -q 'MEMORY.DMP' "${AGENT_LOG}"
+  AssertPassiveGuestCalls
   [ "$(jq -c .preCrashInventory "${EVIDENCE_ROOT}/fixture-run-001/recovery-metadata.json")" = '[]' ]
 
-  # With an explicit BSOD_DET__GUEST_AGENT__BIN the override path is unchanged: it still requires guest-agent.py.
+  # Without the bridge preflight stops while its local inputs are checked, before any guest call.
   rm -rf "${EVIDENCE_ROOT}/fixture-run-001"; mkdir "${EVIDENCE_ROOT}/fixture-run-001"; : > "${AGENT_LOG}"
-  RunStubPassivePreflight BSOD_DET__GUEST_AGENT__BIN="${hostDir}/bridge--host-guest.py"
-  [ "${status}" -ne 0 ]
-  [[ "${output}" == *'watcher helper is missing or not readable: '*'/guest-agent.py'* ]]
-  [ ! -s "${AGENT_LOG}" ]
-
-  # Without the bridge a passive run stops while its local inputs are checked, before any guest call.
   rm "${BATS_TMPDIR}/app/src/scripts/host/bridge--host-guest.py"
   RunStubPassivePreflight
   [ "${status}" -ne 0 ]
@@ -748,27 +726,18 @@ RunStubPassivePreflight() {
   [ ! -s "${AGENT_LOG}" ]
 }
 
-@test 'a passive preflight whose validator a guest execution policy blocks fails without a fallback or metadata' {
-  export EVIDENCE_ROOT="${BATS_TMPDIR}/evidence" OC_LOG="${BATS_TMPDIR}/oc.log" AGENT_LOG="${BATS_TMPDIR}/agent.log"
+@test 'a preflight whose validator a guest execution policy blocks fails without a retry or metadata' {
+  export EVIDENCE_ROOT="${BATS_TMPDIR}/evidence" OC_LOG="${BATS_TMPDIR}/oc.log"
   mkdir -p "${EVIDENCE_ROOT}/fixture-run-001"; echo fixture-evidence-pvc > "${EVIDENCE_ROOT}/.bsod-storage-identity"
-  MakeBridgeAgentMocks
+  MakePreflightMocks
   MakePreflightTree
-  ln -s "${hostDir}/bridge--host-guest.py" "${BATS_TMPDIR}/app/src/scripts/host/bridge--host-guest.py"
-  # A guest-agent.py stand-in that would answer psfile successfully: it must never be called.
-  cat > "${BATS_TMPDIR}/app/src/scripts/host/guest-agent.py" <<'EOF'
-import json, os, sys
-with open(os.environ['GA_LOG'], 'a', encoding='utf-8') as log:
-    log.write(' '.join(sys.argv[1:]) + '\n')
-print(json.dumps({'script': 'validate-crash-settings.ps1', 'action': 'validated', 'ok': True,
-                  'matchesRecommended': True, 'current': {'AutoReboot': 0}, 'pageFile': {'adequate': True}}))
-EOF
   RunStubPassivePreflight PSFILE_EXIT=1
   [ "${status}" -ne 0 ]
   [[ "${output}" == *'guest crash-setting validation failed (passive run: the guest execution policy applies, nothing is bypassed; a refusal shows above)'* ]]
   [[ "${output}" == *'running scripts is disabled on this system'* ]]
   # The validator ran once through the bridge with no execution-policy override; nothing was retried or checked after it.
   [ "$(grep -c '"-File"' "${AGENT_LOG}")" -eq 1 ]; [ "$(grep -ci 'executionpolicy' "${AGENT_LOG}" || true)" -eq 0 ]
-  [ ! -e "${BATS_TMPDIR}/guest-agent.log" ]
+  [ ! -e "${OC_LOG}.blocked" ]
   [ "$(grep -c 'dumpParent=\|MEMORY.DMP' "${AGENT_LOG}" || true)" -eq 0 ]
   [ ! -e "${EVIDENCE_ROOT}/fixture-run-001/recovery-metadata.json" ]
 }

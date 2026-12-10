@@ -463,11 +463,14 @@ AssertBridgePing() {
   AssertNoMockCalls
 }
 
-@test 'watcher CLI: an unknown argument fails with status 1' {
-  RunCli bash "${appWatcher}" --no-such-option
-  [ "${status}" -eq 1 ]
-  grep -q '^bsod-watcher: ERROR: unknown argument: --no-such-option$' <<<"${output}"
-  AssertNoMockCalls
+@test 'watcher CLI: an unknown argument, including the retired --intentional, fails with status 1' {
+  typeset arg=''
+  for arg in --no-such-option --intentional; do
+    RunCli bash "${appWatcher}" "${arg}"
+    [ "${status}" -eq 1 ]
+    grep -qxF "bsod-watcher: ERROR: unknown argument: ${arg}" <<<"${output}"
+    AssertNoMockCalls
+  done
 }
 
 @test 'watcher startup: without bridge--host-guest.py next to it, the watcher stops with a clear error before preflight' {

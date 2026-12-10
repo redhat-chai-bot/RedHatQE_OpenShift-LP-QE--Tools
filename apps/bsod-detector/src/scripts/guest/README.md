@@ -5,7 +5,7 @@ PowerShell scripts that run **inside the Windows guest**. Paths are relative to 
 | Script                        | Purpose                                                                                                                                                   | How it runs                                                                                                                           |
 |-------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------|
 | `configure--OS.ps1`           | Prepare the golden image: crash-dump registry values, page file and, optionally, the VirtIO storage drivers and the QEMU Guest Agent. Safe to run again.  | By hand in an elevated PowerShell session inside the guest. No script in this repository calls it.                                    |
-| `validate-crash-settings.ps1` | Read-only check that the live crash-dump settings match `src/data/crash-control.json`; changes nothing.                                                   | `src/scripts/host/preflight-rhov.sh` through `bridge--host-guest.py psfile` in a passive run, else `guest-agent.py psfile` (or the `BSOD_DET__GUEST_AGENT__BIN` command) (see [Guest-agent communication](#guest-agent-communication)).   |
+| `validate-crash-settings.ps1` | Read-only check that the live crash-dump settings match `src/data/crash-control.json`; changes nothing.                                                   | `src/scripts/host/preflight-rhov.sh` through `bridge--host-guest.py psfile` (see [Guest-agent communication](#guest-agent-communication)). |
 
 `configure--OS.ps1` replaces the earlier separate pre-reboot and post-reboot golden-image scripts, which are no longer
 in this directory. Unlike those scripts, it does not install pvpanic, change the Windows recovery settings, set
@@ -188,8 +188,7 @@ staging, registry-write or reboot code) and runs preflight against stubbed valid
 
 ## Guest-agent communication
 
-How `preflight-rhov.sh` runs `validate-crash-settings.ps1` in a passive run (no `--require-trigger` and no
-`BSOD_DET__GUEST_AGENT__BIN`):
+How `preflight-rhov.sh` runs `validate-crash-settings.ps1` (every preflight guest call goes through the bridge):
 
 ```
 host: bridge--host-guest.py psfile validate-crash-settings.ps1 --companion crash-control.json C:\Windows\Temp\crash-control.json -- -dataFile C:\Windows\Temp\crash-control.json
@@ -207,15 +206,13 @@ stdout/stderr captured → returned to host
 
 The bridge adds no execution-policy override, so the guest's configured PowerShell execution policy applies: it must
 let the uploaded validator run. A policy that blocks it stops preflight, with PowerShell's refusal on the line before
-`guest crash-setting validation failed (passive run: the guest execution policy applies, nothing is bypassed; a refusal shows above)`, and there is no retry through
-`guest-agent.py`. A `--require-trigger` run still uses `guest-agent.py psfile`, which runs the script with
-`-ExecutionPolicy Bypass`, and an explicit `BSOD_DET__GUEST_AGENT__BIN` command is used as it is.
+`guest crash-setting validation failed (passive run: the guest execution policy applies, nothing is bypassed; a refusal shows above)`, and there is no retry and
+no other path that bypasses the policy.
 
 Scripts run this way run as `NT AUTHORITY\SYSTEM`: full Windows privilege, no interactive input.
 
 ## Related
 
 - `src/data/crash-control.json`: recommended values and required absences read by `validate-crash-settings.ps1`.
-- `src/scripts/host/bridge--host-guest.py`: guest-agent bridge used by a passive preflight.
-- `src/scripts/host/guest-agent.py`: execution tunnel used by a `--require-trigger` preflight.
+- `src/scripts/host/bridge--host-guest.py`: guest-agent bridge through which preflight makes every guest call.
 - `src/scripts/host/preflight-rhov.sh`: runs `validate-crash-settings.ps1` and validates its output.

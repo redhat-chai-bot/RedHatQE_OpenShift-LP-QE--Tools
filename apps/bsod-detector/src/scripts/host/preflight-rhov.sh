@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
-# Fail-closed RHOV preflight validation before crash injection and watcher arming.
+# Fail-closed RHOV preflight validation of a passive run before watcher arming.
 # Verifies: local inputs and helpers, evidence storage, cluster permissions, VM/VMI state, storage
 # configuration, recovery-image capability and the guest's crash settings.
 # Produces the metadata JSON consumed by bsod-watcher.sh and extract--guest-os--crash-info.sh.
 # Side effects, only after the args, tools, config and local-inputs phases pass: the run output
 # directory is created when missing (only after its placement is validated) and set to mode 0700, and
 # a durability probe file is written and removed in it; missing evidence and memory-dump PVCs are
-# created; a temporary probe Pod runs and is deleted on exit. In the guest it uploads and runs the
-# read-only validate-crash-settings.ps1 with crash-control.json (C:\Windows\Temp); with
-# --require-trigger it also checks that the operator-provisioned C:\Temp\nmf\notmyfaultc64.exe exists
-# (preflight never downloads, stages or runs it). No VM lifecycle, registry, page file, agent
-# installation or reboot changes (runStrategy must be Manual).
+# created; a temporary probe Pod runs and is deleted on exit. In the guest, through bridge--host-guest.py only, it
+# uploads and runs the read-only validate-crash-settings.ps1 with crash-control.json (C:\Windows\Temp) and runs fixed
+# read-only path and dump-inventory checks. No VM lifecycle, registry, page file, agent installation or reboot changes
+# (runStrategy must be Manual).
 # Phases run in this order and Die names the failing one: args, tools, config, local-inputs,
 # evidence-storage, run-output, vm, storage, rbac, recovery-image, guest, metadata.
 set -euxo pipefail; shopt -s inherit_errexit
@@ -25,12 +24,11 @@ typeset appDir="${srcDir}/../../.."
 # validate-crash-settings.ps1 (any other file name is refused before anything runs, and the output
 # must come from that validator). There is no fallback to the former configuration script.
 typeset -A cfgArr=(
-    [ns]='' [vm]='' [outDir]='' [metadataFile]='' [runId]='' [diskTarget]='' [isTriggerRequired]=0
+    [ns]='' [vm]='' [outDir]='' [metadataFile]='' [runId]='' [diskTarget]=''
     [snapClass]="${BSOD_DET__SNAPSHOT__CLASS:-}" [recoveryImage]="${BSOD_DET__RECOVERY__IMAGE:-}"
     [memoryPvc]="${BSOD_DET__MEMORY__DUMP_PVC:-}" [evidenceRoot]="${BSOD_DET__EVIDENCE__MOUNT:-}"
     [evidenceKind]="${BSOD_EVIDENCE_VOLUME_KIND:-}" [evidenceId]="${BSOD_DET__EVIDENCE__STORAGE_ID:-}"
     [evidenceSize]="${BSOD_DET__EVIDENCE__STORAGE_SIZE:-200Gi}" [minFreeGiB]="${BSOD_DET__EVIDENCE__MIN_FREE_GIB:-20}"
-    [guestAgentBin]="${BSOD_DET__GUEST_AGENT__BIN:-}"
     # Empty unless overridden: FindFile resolves the default in the local-inputs phase.
     [validatorScript]="${BSOD_DET__VALIDATE__CRASH_SETTINGS:-${BSOD_DET__CONFIGURE__DUMPS:-}}"
     [crashControlFile]="${BSOD_DET__CRASH_CONTROL__FILE:-}"
@@ -133,9 +131,11 @@ trap 'exit 143' TERM
 
 while (($#)); do
     case "${1}" in
-      (--require-trigger) cfgArr[isTriggerRequired]=1; shift;;
+      # Retired with the intentional crash mode: refused rather than ignored, before anything else runs.
+      (--require-trigger)
+        Die '--require-trigger was retired with the intentional crash mode; preflight checks passive runs only';;
       (-h|--help)
-        echo "usage: ${scrName} --ns NS --vm VM --out RUN_DIR --metadata FILE --run-id ID --evidence-mount MOUNT --evidence-volume-kind pvc|network|csi --evidence-storage-id ID --snap-class CLASS --recovery-image IMAGE@sha256:DIGEST --memory-dump-pvc PVC [--disk-target vda] [--require-trigger]"
+        echo "usage: ${scrName} --ns NS --vm VM --out RUN_DIR --metadata FILE --run-id ID --evidence-mount MOUNT --evidence-volume-kind pvc|network|csi --evidence-storage-id ID --snap-class CLASS --recovery-image IMAGE@sha256:DIGEST --memory-dump-pvc PVC [--disk-target vda]"
         exit 0
         ;;
       (*)
@@ -144,6 +144,8 @@ while (($#)); do
         ;;
     esac
 done
+[[ -z "${BSOD_DET__GUEST_AGENT__BIN:-}" ]] ||
+    Die 'BSOD_DET__GUEST_AGENT__BIN was retired with the intentional crash mode; guest calls use the bridge; unset it'
 
 phase=tools
 for item in oc virtctl jq python3 sha256sum findmnt timeout realpath sync; do command -v "${item}" 1> /dev/null || Die "required local tool '${item}' is not installed"; done
@@ -172,45 +174,28 @@ for item in ns:namespace vm:VM snapClass:snapshot-class memoryPvc:memory-dump-PV
 
 phase=local-inputs
 [[ -d "${srcDir}" && -r "${srcDir}" && -x "${srcDir}" ]] || Die "host scripts directory not accessible: ${srcDir}"
-# A passive run (no --require-trigger) without BSOD_DET__GUEST_AGENT__BIN makes every guest call through
-# bridge--host-guest.py and does not need guest-agent.py; any other run uses guest-agent.py (or the override) as before.
-typeset -i isBridgeOnly=0
-((cfgArr[isTriggerRequired] != 0)) || [[ -n "${cfgArr[guestAgentBin]}" ]] || isBridgeOnly=1
-typeset -a readHelperArr=(guest-agent.py reliability.py)
-((isBridgeOnly == 0)) || readHelperArr=(reliability.py)
 # bsod-watcher.sh runs the extractor and collect-host-signals.sh from this directory after a crash, and
-# reliability.py through python3; preflight runs guest-agent.py (as bsod-runner.sh does) or, in a passive run,
-# bridge--host-guest.py (found by name below), and reliability.py itself. Checking them here stops a run before
-# arming instead of losing the evidence of a crash it cannot process.
+# reliability.py through python3; preflight runs reliability.py itself and bridge--host-guest.py (found by name below).
+# Checking them here stops a run before arming instead of losing the evidence of a crash it cannot process.
 for item in extract--guest-os--crash-info.sh collect-host-signals.sh; do
     [[ -f "${srcDir}/${item}" && -x "${srcDir}/${item}" ]] || Die "watcher helper is missing or not executable: ${srcDir}/${item}"
 done
-for item in "${readHelperArr[@]}"; do
-    [[ -f "${srcDir}/${item}" && -r "${srcDir}/${item}" ]] || Die "watcher helper is missing or not readable: ${srcDir}/${item}"
-done
+[[ -f "${srcDir}/reliability.py" && -r "${srcDir}/reliability.py" ]] ||
+    Die "watcher helper is missing or not readable: ${srcDir}/reliability.py"
 # Files preflight reads or runs itself are found by name. Each is a separate assignment, so a FindFile
 # failure stops the script here (a failure inside a declaration or a command argument would not).
 [[ -n "${cfgArr[validatorScript]}" ]] || cfgArr[validatorScript]="$(FindFile validate-crash-settings.ps1)"
 [[ -n "${cfgArr[crashControlFile]}" ]] || cfgArr[crashControlFile]="$(FindFile crash-control.json)"
 [[ -r "${cfgArr[validatorScript]}" && -r "${cfgArr[crashControlFile]}" ]] || Die 'guest validation inputs are missing'
-typeset guestAgentPy=''; ((isBridgeOnly)) || guestAgentPy="$(FindFile guest-agent.py)"
 typeset reliabilityPy=''; reliabilityPy="$(FindFile reliability.py)"
-typeset -a guestAgentArr=(python3 "${guestAgentPy}")
-[[ -z "${cfgArr[guestAgentBin]}" ]] || guestAgentArr=("${cfgArr[guestAgentBin]}")
-# A passive run without BSOD_DET__GUEST_AGENT__BIN sends its fixed read-only guest calls (agent ping, crash-settings
-# validation, guest paths, pre-crash dump inventory) through bridge--host-guest.py, which targets only the exported Pod
-# and <ns>_<vm> domain. Its psfile adds no execution-policy override, so a guest policy that blocks the validator stops
-# the run; there is no retry through guest-agent.py. A --require-trigger run, or one with BSOD_DET__GUEST_AGENT__BIN,
-# keeps one helper for every guest call, as before.
-typeset -a checkAgentArr=("${guestAgentArr[@]}")
-typeset policyHint=''
-if ((isBridgeOnly)); then
-    typeset bridgePy=''; bridgePy="$(FindFile bridge--host-guest.py)"
-    [[ -r "${bridgePy}" ]] || Die "guest bridge is not readable: ${bridgePy}"
-    # The bridge also reads BSOD_DET__NS; dropping an inherited value keeps it on the namespace preflight exports.
-    checkAgentArr=(env -u BSOD_DET__NS python3 "${bridgePy}")
-    policyHint=' (passive run: the guest execution policy applies, nothing is bypassed; a refusal shows above)'
-fi
+# Every guest call is a fixed read-only command (agent ping, crash-settings validation, guest paths, pre-crash dump
+# inventory) sent through bridge--host-guest.py, which targets only the exported Pod and <ns>_<vm> domain. Its psfile
+# adds no execution-policy override, so a guest policy that blocks the validator stops the run.
+typeset bridgePy=''; bridgePy="$(FindFile bridge--host-guest.py)"
+[[ -r "${bridgePy}" ]] || Die "guest bridge is not readable: ${bridgePy}"
+# The bridge also reads BSOD_DET__NS; dropping an inherited value keeps it on the namespace preflight exports.
+typeset -a checkAgentArr=(env -u BSOD_DET__NS python3 "${bridgePy}")
+typeset policyHint=' (passive run: the guest execution policy applies, nothing is bypassed; a refusal shows above)'
 for item in get download; do
     RunTimed 10 virtctl memory-dump "${item}" --help 1> /dev/null || Die "virtctl does not provide memory-dump ${item}"
 done
@@ -336,8 +321,8 @@ esac
 Cleanup
 
 phase=guest
-# guest-agent.py and bridge--host-guest.py identify their target from these variables (BSOD_DET__NAMESPACE is required
-# when the VM name is set); bsod-runner.sh exports the launcher Pod and domain the same way for its guest commands.
+# bridge--host-guest.py identifies its target from these variables (it accepts BSOD_DET__NAMESPACE for BSOD_DET__NS);
+# bsod-runner.sh exports the launcher Pod and domain the same way for the watcher.
 export BSOD_DET__NAMESPACE="${cfgArr[ns]}" BSOD_DET__VM__NAME="${cfgArr[vm]}" BSOD_DET__POD__NAME="${metaArr[launcherPod]}" BSOD_DET__DOMAIN__NAME="${metaArr[domain]}"
 # The QEMU guest agent is installed and checked when the golden image is built (configure--OS.ps1
 # -task 0x02 installs it and verifies the QEMU-GA service). There is no bootstrap: installing the
@@ -362,10 +347,8 @@ jq -e '.script == "validate-crash-settings.ps1" and .action == "validated" and .
   Die "guest crash settings do not match the golden image (nothing was changed; rebuild or fix the golden image): $(jq -c '{mismatches,pageFile}' <<<"${validation}" || printf '%s' "${validation}")"
 
 typeset guestChecks=''; guestChecks="$(RunTimed 60 "${checkAgentArr[@]}" exec powershell.exe -NoProfile -Command \
-  "\$r=[ordered]@{windows=(Test-Path 'C:\Windows');dumpParent=(Test-Path 'C:\Windows');notMyFault=(Test-Path 'C:\Temp\nmf\notmyfaultc64.exe')}; \$r|ConvertTo-Json -Compress")" || Die 'guest diagnostic path verification failed'
+  "\$r=[ordered]@{windows=(Test-Path 'C:\Windows');dumpParent=(Test-Path 'C:\Windows')}; \$r|ConvertTo-Json -Compress")" || Die 'guest diagnostic path verification failed'
 jq -e '.windows == true and .dumpParent == true' <<<"${guestChecks}" 1> /dev/null || Die 'required guest dump paths are missing'
-# --require-trigger: the operator provisions NotMyFault on the guest beforehand; preflight only checks that it is present.
-((cfgArr[isTriggerRequired] == 0)) || jq -e '.notMyFault == true' <<<"${guestChecks}" 1> /dev/null || Die 'reviewed NotMyFault binary is missing'
 
 # Pre-crash inventory: records an existing MEMORY.DMP so post-crash comparison can identify a new one.
 typeset inventory=''; inventory="$(RunTimed 60 "${checkAgentArr[@]}" exec powershell.exe -NoProfile -Command \

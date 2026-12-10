@@ -41,20 +41,11 @@ TARGET
 
 CALLERS
     bsod-watcher.sh runs this file for its arming and watch pings.
-    preflight-rhov.sh runs this file for every guest call of a passive run
-    (no --require-trigger and no BSOD_DET__GUEST_AGENT__BIN): the agent
-    ping, the crash-settings validation and its fixed read-only checks. It
-    runs guest-agent.py for every call of a --require-trigger run, and the
-    file BSOD_DET__GUEST_AGENT__BIN names for every call when it is set.
-    guest-agent.py stays next to this file: preflight-rhov.sh requires it
-    in its helper check except in such a passive run, and
-    bsod-pipeline/bsod-runner.sh runs it for its intentional-mode guest
-    commands. The runner reads BSOD_DET__GUEST_AGENT__BIN too, so an
-    intentional run must not point it at this file, which has no crash
-    launcher. Unlike guest-agent.py, psfile adds no execution-policy
-    override: a guest policy that blocks the script fails psfile with
-    PowerShell's exit code, while the bridge's own errors carry the
-    `bridge--host-guest:` prefix.
+    preflight-rhov.sh runs this file for every guest call: the agent ping,
+    the crash-settings validation and its fixed read-only checks. psfile
+    adds no execution-policy override: a guest policy that blocks the
+    script fails psfile with PowerShell's exit code, while the bridge's own
+    errors carry the `bridge--host-guest:` prefix.
 
 EXIT STATUS
     The exec and psfile subcommands exit with the low 8 bits of the guest
