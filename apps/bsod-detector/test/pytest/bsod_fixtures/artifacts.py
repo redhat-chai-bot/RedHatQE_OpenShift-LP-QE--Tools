@@ -27,15 +27,9 @@ def PngBytes(width: int = 1, height: int = 1, isCrcCorrupt: bool = False) -> byt
     return b'\x89PNG\r\n\x1a\n' + ihdr + Chunk(b'IEND', b'')
 
 
-def Pagedu64Bytes(code: int, parameters=(0, 0, 0, 0), size: int = PAGEDU64_HEADER_SIZE,
-                  signature: bytes = b'PAGEDU64') -> bytes:
-    '''A Windows kernel dump header: signature, bug-check code at 0x38 and four parameters from 0x40.'''
-    data = bytearray(max(size, 8))
-    data[:8] = signature
-    if size >= 0x60:
-        struct.pack_into('<I', data, 0x38, code)
-        struct.pack_into('<4Q', data, 0x40, *parameters)
-    return bytes(data[:size])
+def Pagedu64Bytes(*, size: int = PAGEDU64_HEADER_SIZE, signature: bytes = b'PAGEDU64') -> bytes:
+    '''A Windows kernel dump header as far as ValidateDump reads it: the signature, zero-padded to `size` bytes.'''
+    return (signature + bytes(size))[:size]
 
 
 def ElfCoreBytes(elfType: int = 4, programCount: int = 1, trailing: bytes = b'') -> bytes:
@@ -92,8 +86,8 @@ class ArtifactFactory:
     def Screenshot(self, name: str = 'bsod-screenshot.png', **options) -> Path:
         return self.Write(name, PngBytes(**options))
 
-    def Dump(self, name: str = 'MEMORY.DMP', code: int = 0x0A, **options) -> Path:
-        return self.Write(name, Pagedu64Bytes(code, **options))
+    def Dump(self, name: str = 'MEMORY.DMP', **options) -> Path:
+        return self.Write(name, Pagedu64Bytes(**options))
 
     def MemoryElf(self, name: str = 'vm-memory.elf', **options) -> Path:
         return self.Write(name, ElfCoreBytes(**options))

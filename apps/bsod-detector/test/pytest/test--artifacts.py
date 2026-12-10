@@ -37,7 +37,7 @@ def test_Classify_MapsEvidenceFileNamesToKinds(fxtReliability, tmp_path, name, k
 
 @pytest.mark.parametrize(('name', 'kind', 'data', 'expected'), [
     pytest.param('bsod-screenshot.png', 'screenshot', PngBytes(), (True, 'png'), id='png'),
-    pytest.param('MEMORY.DMP', 'dump', Pagedu64Bytes(0x0A), (True, 'dump'), id='pagedu64-dump'),
+    pytest.param('MEMORY.DMP', 'dump', Pagedu64Bytes(), (True, 'dump'), id='pagedu64-dump'),
     pytest.param('vm-memory.elf', 'memory', ElfCoreBytes(), (True, 'elf'), id='elf-core'),
     pytest.param('vm-memory.elf', 'memory', ElfCoreBytes(trailing=bytes(16)), (True, 'elf'), id='elf-zero-padded'),
     pytest.param('vm-memory.elf.tar.gz', 'memory', MemoryTargzBytes(), (True, 'tar.gz[elf]'), id='memory-targz'),
@@ -53,8 +53,8 @@ def test_ArtifactType_AcceptsWellFormedSyntheticArtifacts(fxtReliability, fxtArt
     pytest.param('bsod-screenshot.png', 'screenshot', PngBytes(isCrcCorrupt=True), (False, 'png'), id='png-bad-crc'),
     pytest.param('bsod-screenshot.png', 'screenshot', PngBytes(width=0), (False, 'png'), id='png-zero-width'),
     pytest.param('bsod-screenshot.png', 'screenshot', b'P6\n1 1\n255\n\x00\x00\x00', (False, 'unknown'), id='not-png'),
-    pytest.param('MEMORY.DMP', 'dump', Pagedu64Bytes(0x0A, size=16), (False, 'dump[truncated]'), id='truncated-dump'),
-    pytest.param('MEMORY.DMP', 'dump', Pagedu64Bytes(0x0A, signature=MINIDUMP_SIGNATURE),
+    pytest.param('MEMORY.DMP', 'dump', Pagedu64Bytes(size=16), (False, 'dump[truncated]'), id='truncated-dump'),
+    pytest.param('MEMORY.DMP', 'dump', Pagedu64Bytes(signature=MINIDUMP_SIGNATURE),
                  (False, 'dump[invalid-signature]'), id='minidump-signature'),
     pytest.param('vm-memory.elf', 'memory', ElfCoreBytes(elfType=2), (False, 'elf'), id='elf-not-core'),
     pytest.param('vm-memory.elf', 'memory', ElfCoreBytes(trailing=b'\x01'), (False, 'elf'), id='elf-trailing-data'),
@@ -78,10 +78,10 @@ def test_ArtifactType_RejectsMalformedSyntheticArtifacts(fxtReliability, fxtArti
 
 
 @pytest.mark.parametrize(('kind', 'name', 'data', 'exitCode', 'expected'), [
-    pytest.param('dump', 'MEMORY.DMP', Pagedu64Bytes(0x0A), 0, {'ok': True, 'format': 'dump'}, id='valid-dump'),
+    pytest.param('dump', 'MEMORY.DMP', Pagedu64Bytes(), 0, {'ok': True, 'format': 'dump'}, id='valid-dump'),
     pytest.param('screenshot', 'bsod-screenshot.png', PngBytes(), 0, {'ok': True, 'format': 'png'}, id='valid-png'),
     pytest.param('dump', 'MEMORY.DMP', b'', 1, {'ok': False, 'error': 'missing-or-empty'}, id='empty-file'),
-    pytest.param('dump', 'MEMORY.DMP', Pagedu64Bytes(0x0A, size=64), 1,
+    pytest.param('dump', 'MEMORY.DMP', Pagedu64Bytes(size=64), 1,
                  {'ok': False, 'error': 'invalid-signature', 'format': 'dump[truncated]'}, id='truncated-dump'),
 ])
 def test_ValidateArtifact_EmitsMetadataOrAStructuredError(fxtRunReliability, fxtArtifacts, kind, name, data, exitCode,

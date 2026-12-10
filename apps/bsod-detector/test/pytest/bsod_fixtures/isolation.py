@@ -10,24 +10,18 @@ fixtures are covered too):
 Both raise ExternalAccessBlocked. fxtOfflineGuard (autouse, function scope) also gives each test an empty HOME, a
 KUBECONFIG that does not exist and no cluster, proxy or SSH agent variables.
 
-These layers catch accidental process or network use by the suite and the local scripts it calls; they are not a
-security sandbox. Code can still reach the operating system in ways neither layer sees (for example ctypes or a C
-extension), so the suite runs only trusted local code.
+There is no exemption: the suite starts no process, and no command, argv or path is admitted.
 
-The only process allowed is the local dump-header parser: components.RunDumpParser starts it with ORIGINAL_POPEN inside
-AllowProcess, which admits that one argv, and only for a working directory under the suite's temporary base.
+These layers catch accidental process or network use by the suite and the code it calls; they are not a security
+sandbox. Code can still reach the operating system in ways neither layer sees (for example ctypes or a C extension),
+so the suite runs only trusted local code.
 '''
 import os
 import socket
 import subprocess
 import sys
-from contextlib import contextmanager
-from pathlib import Path
 
 import pytest
-
-# Captured at import, before the guard replaces subprocess.Popen; used only by components.RunDumpParser.
-ORIGINAL_POPEN = subprocess.Popen
 
 # os functions that start or replace a process.
 PROCESS_FUNCTIONS = (
@@ -55,8 +49,8 @@ EXTERNAL_ENV = (
     'KUBERNETES_SERVICE_HOST', 'KUBERNETES_SERVICE_PORT', 'SSH_AUTH_SOCK',
     'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy',
 )
-# Guard state shared with the audit hook and components.RunDumpParser.
-GUARD_STATE = {'isActive': False, 'allowedArgv': None, 'tempRoot': None}
+# Guard state read by the audit hook.
+GUARD_STATE = {'isActive': False}
 
 
 class ExternalAccessBlocked(BaseException):
@@ -75,40 +69,26 @@ def Refuse(action: str):
 
 
 def AuditGuard(event: str, args: tuple) -> None:
-    '''Audit hook: while the guard is active, refuse BLOCKED_AUDIT_EVENTS except the one process AllowProcess admits.'''
-    if (not GUARD_STATE['isActive']) or (event not in BLOCKED_AUDIT_EVENTS):
-        return
-    allowedArgv = GUARD_STATE['allowedArgv']
-    if (event == 'subprocess.Popen') and (allowedArgv is not None) and (list(args[1]) == allowedArgv):
-        return
-    raise ExternalAccessBlocked(f'offline suite: audit event {event} is not allowed')
+    '''Audit hook: while the guard is active, refuse every BLOCKED_AUDIT_EVENTS event, whatever its arguments.'''
+    if GUARD_STATE['isActive'] and (event in BLOCKED_AUDIT_EVENTS):
+        raise ExternalAccessBlocked(f'offline suite: audit event {event} is not allowed')
 
 
 # An audit hook cannot be removed again; it does nothing unless a suite module is running (GUARD_STATE['isActive']).
 sys.addaudithook(AuditGuard)
 
 
-@contextmanager
-def AllowProcess(argv: list[str]):
-    '''Admit exactly one process start with this argv; used only by components.RunDumpParser.'''
-    GUARD_STATE['allowedArgv'] = list(argv)
-    try:
-        yield
-    finally:
-        GUARD_STATE['allowedArgv'] = None
-
-
 @pytest.fixture(scope='module', autouse=True)
-def fxtOfflineModuleGuard(tmp_path_factory):
+def fxtOfflineModuleGuard():
     '''Refuse processes and connections for the whole test module, including its module-scoped fixtures.'''
     with pytest.MonkeyPatch.context() as patcher:
         for (owner, name, action) in GUARDED_ATTRIBUTES:
             patcher.setattr(owner, name, Refuse(action))
-        GUARD_STATE.update(isActive=True, tempRoot=Path(tmp_path_factory.getbasetemp()).resolve())
+        GUARD_STATE['isActive'] = True
         try:
             yield
         finally:
-            GUARD_STATE.update(isActive=False, allowedArgv=None, tempRoot=None)
+            GUARD_STATE['isActive'] = False
 
 
 @pytest.fixture(autouse=True)

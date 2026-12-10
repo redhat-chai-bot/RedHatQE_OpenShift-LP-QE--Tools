@@ -30,8 +30,8 @@ Trigger behaviour, its prerequisites and its confirmation gates are unchanged.
 `bash apps/bsod-detector/test/run-tests.sh` runs the Python unit tests and then every Bats suite, including
 `test-bsod-runner.bats` and `test-bsod-watcher.bats`. A single suite can be run directly, for example
 `bats apps/bsod-detector/test/test-rhov-reliability.bats`. The suites need bats-core, jq, python3 and a `grep` that supports `-P`.
-A separate offline pytest suite for the passive helpers (artifact validation, evidence summaries, dump-header reports)
-runs with `bash apps/bsod-detector/test/pytest/run-tests--pytest.sh`; see
+A separate offline pytest suite for the passive helpers in `reliability.py` (artifact validation, evidence summaries,
+capture decisions) runs with `bash apps/bsod-detector/test/pytest/run-tests--pytest.sh`; see
 [`test/pytest/README.md`](test/pytest/README.md) for setup and selection.
 
 ---

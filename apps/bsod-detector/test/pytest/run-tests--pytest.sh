@@ -1,7 +1,7 @@
 #!/bin/bash
 # Offline pytest suite of the BSOD detector: synthetic inputs in temporary directories only; no cluster, guest,
 # network or crash. Separate from ../run-tests.sh (unittest and Bats), which it does not run or change.
-# Usage: run-tests--pytest.sh [pytest arguments], e.g. -k Classify, -m 'not parser' or test--dump-header.py.
+# Usage: run-tests--pytest.sh [pytest arguments], e.g. -k Classify or test--decisions.py.
 # Setup, selection and the isolation rules: README.md next to this script.
 set -euxo pipefail; shopt -s inherit_errexit
 
