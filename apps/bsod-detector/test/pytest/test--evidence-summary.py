@@ -15,6 +15,14 @@ INTENTIONAL_ARTIFACTS = {
     'log': ('watcher.log', 'watcher armed\n'),
     'json': ('recovery-metadata.json', '{"runId": "fixture-run-001"}'),
 }
+# rhov-snapshot-recovery as pull request #2 left it: memory, evtx, json and checksums are required (no log, no
+#   screenshot), plus passing parse-dump-header.json and events.json results.
+SNAPSHOT_ARTIFACTS = {
+    'memory': INTENTIONAL_ARTIFACTS['memory'],
+    'evtx': ('System.evtx', EvtxBytes()),
+    'json': INTENTIONAL_ARTIFACTS['json'],
+}
+SNAPSHOT_RESULTS = ('parse-dump-header.json', 'events.json')
 
 
 # The stage error file, inside the run directory; its name classifies as a log, so the summary must skip it explicitly.
@@ -144,3 +152,39 @@ def test_WriteSummary_RejectsAnUnknownMode(fxtRunReliability, fxtArtifacts):
     (status, summary) = Summarize(fxtRunReliability, fxtArtifacts.root, 'no-such-mode')
     assert (status, summary['ok']) == (1, False)
     assert summary['stageErrors'] == [{'stage': 'summary', 'error': 'unknown summary mode: no-such-mode'}]
+
+
+def WriteSnapshotEvidence(reliability, artifacts, omit: tuple[str, ...] = ()) -> None:
+    '''Write snapshot-recovery evidence and its checksum manifest, leaving out the kinds and result files in `omit`.'''
+    for (kind, (name, data)) in SNAPSHOT_ARTIFACTS.items():
+        if kind not in omit:
+            artifacts.Write(name, data)
+    for name in SNAPSHOT_RESULTS:
+        if name not in omit:
+            artifacts.Write(name, '{"ok": true}')
+    if 'checksums' not in omit:
+        WriteManifest(reliability, artifacts)
+
+
+def test_WriteSummary_SnapshotRecoveryNeedsNoLogOrScreenshot(fxtReliability, fxtRunReliability, fxtArtifacts):
+    WriteSnapshotEvidence(fxtReliability, fxtArtifacts)
+    (status, summary) = Summarize(fxtRunReliability, fxtArtifacts.root, 'rhov-snapshot-recovery')
+    assert (status, summary['ok'], summary['missingRequiredArtifactTypes'], summary['invalidArtifacts']) == \
+        (0, True, [], [])
+    assert {record['type'] for record in summary['artifacts']} == {'memory', 'evtx', 'json', 'checksums'}
+
+
+@pytest.mark.parametrize(('omit', 'missing'), [
+    pytest.param(('memory',), ['memory'], id='memory'),
+    pytest.param(('evtx',), ['evtx'], id='evtx'),
+    pytest.param(('checksums',), ['checksums'], id='checksums'),
+    pytest.param(('parse-dump-header.json',), ['json:parse-dump-header.json'], id='dump-header-result'),
+    pytest.param(('events.json',), ['json:events.json'], id='events-result'),
+    # Without any JSON file the kind itself is missing too, not only the two result files.
+    pytest.param(('json', *SNAPSHOT_RESULTS), ['json', 'json:events.json', 'json:parse-dump-header.json'], id='all-json'),
+])
+def test_WriteSummary_SnapshotRecoveryListsEachMissingRequirement(fxtReliability, fxtRunReliability, fxtArtifacts,
+                                                                  omit, missing):
+    WriteSnapshotEvidence(fxtReliability, fxtArtifacts, omit)
+    (status, summary) = Summarize(fxtRunReliability, fxtArtifacts.root, 'rhov-snapshot-recovery')
+    assert (status, summary['ok'], summary['missingRequiredArtifactTypes']) == (1, False, missing)
