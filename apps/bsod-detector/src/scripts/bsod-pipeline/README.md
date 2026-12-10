@@ -20,7 +20,8 @@ The mode is never implied: without a terminal, `--mode` must be given, and piped
 
 The runner passes its deadline to the watcher as `BSOD_DET__TIMEOUT__ARMED` and refuses a caller's different value of
 that name. `BSOD_DET__GUEST_AGENT__BIN`, if set, replaces `guest-agent.py` for preflight and for the runner's own guest
-commands; `intentional` mode needs its `exec-crash`, which `bridge--host-guest.py` does not provide.
+commands; `intentional` mode needs its `exec-crash`, which `bridge--host-guest.py` does not provide. Without it, a
+`watch`-mode preflight sends its agent ping and fixed read-only guest checks through `bridge--host-guest.py`.
 
 ## Prerequisites
 

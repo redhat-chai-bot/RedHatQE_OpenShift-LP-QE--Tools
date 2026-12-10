@@ -41,8 +41,11 @@ TARGET
 
 CALLERS
     bsod-watcher.sh runs this file for its arming and watch pings.
-    preflight-rhov.sh runs guest-agent.py by default and this file instead
-    when BSOD_DET__GUEST_AGENT__BIN names it.
+    preflight-rhov.sh runs this file for the agent ping and its fixed
+    read-only guest checks in a passive run (no --require-trigger and no
+    BSOD_DET__GUEST_AGENT__BIN), guest-agent.py for its crash-settings
+    validation and for every call of a --require-trigger run, and the file
+    BSOD_DET__GUEST_AGENT__BIN names for every call when it is set.
     guest-agent.py stays next to this file: preflight-rhov.sh requires it
     in its helper check, and bsod-pipeline/bsod-runner.sh runs it for its
     intentional-mode guest commands. The runner reads

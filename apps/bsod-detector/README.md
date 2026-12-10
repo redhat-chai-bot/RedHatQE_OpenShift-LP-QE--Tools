@@ -9,7 +9,7 @@ component pull requests into one change against `feat/add-bsod-detector`:
 
 | Pull request | Included |
 |---|---|
-| #65 | `src/scripts/host/bridge--host-guest.py`, the guest-agent bridge `bsod-watcher.sh` uses. `guest-agent.py` is kept for preflight and the runner's `intentional`-mode guest commands. |
+| #65 | `src/scripts/host/bridge--host-guest.py`, the guest-agent bridge `bsod-watcher.sh` uses. `guest-agent.py` is kept for preflight's crash-settings validation and `--require-trigger` runs and for the runner's `intentional`-mode guest commands; a passive preflight sends its agent ping and fixed guest checks through the bridge. |
 | #63 | `src/scripts/host/bsod-watcher.sh`, the passive crash watcher. |
 | #64 | `src/scripts/bsod-pipeline/bsod-runner.sh`, the pipeline entry point; the former crash-injector directory is removed. |
 | #57 | `src/data/crash-control.json`: `DedicatedDumpFile` must be absent; the page file is a `C:` entry of at least RAM + 257 MB. |

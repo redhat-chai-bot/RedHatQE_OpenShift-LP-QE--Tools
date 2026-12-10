@@ -174,8 +174,8 @@ phase=local-inputs
 [[ -d "${srcDir}" && -r "${srcDir}" && -x "${srcDir}" ]] || Die "host scripts directory not accessible: ${srcDir}"
 # bsod-watcher.sh runs the extractor and collect-host-signals.sh from this directory after a crash, and
 # reliability.py through python3; preflight runs guest-agent.py (as bsod-runner.sh does) and reliability.py
-# itself. Checking them here stops a run before arming instead of losing the evidence of a crash it cannot
-# process.
+# itself (a passive run also runs bridge--host-guest.py, found by name below). Checking them here stops a run
+# before arming instead of losing the evidence of a crash it cannot process.
 for item in extract--guest-os--crash-info.sh collect-host-signals.sh; do
     [[ -f "${srcDir}/${item}" && -x "${srcDir}/${item}" ]] || Die "watcher helper is missing or not executable: ${srcDir}/${item}"
 done
@@ -191,6 +191,18 @@ typeset guestAgentPy=''; guestAgentPy="$(FindFile guest-agent.py)"
 typeset reliabilityPy=''; reliabilityPy="$(FindFile reliability.py)"
 typeset -a guestAgentArr=(python3 "${guestAgentPy}")
 [[ -z "${cfgArr[guestAgentBin]}" ]] || guestAgentArr=("${cfgArr[guestAgentBin]}")
+# A passive run (no --require-trigger, no BSOD_DET__GUEST_AGENT__BIN) sends its fixed read-only guest checks (agent
+# ping, guest paths, pre-crash dump inventory) through bridge--host-guest.py, which targets only the exported Pod and
+# <ns>_<vm> domain. The crash-settings validation keeps guest-agent.py, whose psfile overrides the guest's execution
+# policy (the bridge's does not). A --require-trigger run, or one with BSOD_DET__GUEST_AGENT__BIN, keeps one helper for
+# every guest call, as before.
+typeset -a checkAgentArr=("${guestAgentArr[@]}")
+if ((cfgArr[isTriggerRequired] == 0)) && [[ -z "${cfgArr[guestAgentBin]}" ]]; then
+    typeset bridgePy=''; bridgePy="$(FindFile bridge--host-guest.py)"
+    [[ -r "${bridgePy}" ]] || Die "guest bridge is not readable: ${bridgePy}"
+    # The bridge also reads BSOD_DET__NS; dropping an inherited value keeps it on the namespace preflight exports.
+    checkAgentArr=(env -u BSOD_DET__NS python3 "${bridgePy}")
+fi
 for item in get download; do
     RunTimed 10 virtctl memory-dump "${item}" --help 1> /dev/null || Die "virtctl does not provide memory-dump ${item}"
 done
@@ -316,14 +328,14 @@ esac
 Cleanup
 
 phase=guest
-# guest-agent.py identifies its target from these variables (BSOD_DET__NAMESPACE is required when the
-# VM name is set); bsod-runner.sh exports the launcher Pod and domain the same way for its guest commands.
+# guest-agent.py and bridge--host-guest.py identify their target from these variables (BSOD_DET__NAMESPACE is required
+# when the VM name is set); bsod-runner.sh exports the launcher Pod and domain the same way for its guest commands.
 export BSOD_DET__NAMESPACE="${cfgArr[ns]}" BSOD_DET__VM__NAME="${cfgArr[vm]}" BSOD_DET__POD__NAME="${metaArr[launcherPod]}" BSOD_DET__DOMAIN__NAME="${metaArr[domain]}"
 # The QEMU guest agent is installed and checked when the golden image is built (configure--OS.ps1
 # -task 0x02 installs it and verifies the QEMU-GA service). There is no bootstrap: installing the
 # agent needs a responding agent, so an unresponsive agent is a golden-image problem.
 for ((i = 1; i <= pingTries; i++)); do
-    RunTimed 15 "${guestAgentArr[@]}" ping 1> /dev/null && { isPingOk=1; break; }
+    RunTimed 15 "${checkAgentArr[@]}" ping 1> /dev/null && { isPingOk=1; break; }
     : "qemu guest agent ping attempt ${i} failed; retrying..."
     sleep 3
 done
@@ -341,14 +353,14 @@ jq -e '.script == "validate-crash-settings.ps1" and .action == "validated" and .
   .matchesRecommended == true and .current.AutoReboot == 0 and .pageFile.adequate == true' <<<"${validation}" 1> /dev/null || \
   Die "guest crash settings do not match the golden image (nothing was changed; rebuild or fix the golden image): $(jq -c '{mismatches,pageFile}' <<<"${validation}" || printf '%s' "${validation}")"
 
-typeset guestChecks=''; guestChecks="$(RunTimed 60 "${guestAgentArr[@]}" exec powershell.exe -NoProfile -Command \
+typeset guestChecks=''; guestChecks="$(RunTimed 60 "${checkAgentArr[@]}" exec powershell.exe -NoProfile -Command \
   "\$r=[ordered]@{windows=(Test-Path 'C:\Windows');dumpParent=(Test-Path 'C:\Windows');notMyFault=(Test-Path 'C:\Temp\nmf\notmyfaultc64.exe')}; \$r|ConvertTo-Json -Compress")" || Die 'guest diagnostic path verification failed'
 jq -e '.windows == true and .dumpParent == true' <<<"${guestChecks}" 1> /dev/null || Die 'required guest dump paths are missing'
 # --require-trigger: the operator provisions NotMyFault on the guest beforehand; preflight only checks that it is present.
 ((cfgArr[isTriggerRequired] == 0)) || jq -e '.notMyFault == true' <<<"${guestChecks}" 1> /dev/null || Die 'reviewed NotMyFault binary is missing'
 
 # Pre-crash inventory: records an existing MEMORY.DMP so post-crash comparison can identify a new one.
-typeset inventory=''; inventory="$(RunTimed 60 "${guestAgentArr[@]}" exec powershell.exe -NoProfile -Command \
+typeset inventory=''; inventory="$(RunTimed 60 "${checkAgentArr[@]}" exec powershell.exe -NoProfile -Command \
   "\$p=@('C:\Windows\MEMORY.DMP'); \$r=@(\$p|? {Test-Path \$_}|% {\$i=Get-Item \$_; [ordered]@{path=\$i.FullName;size=\$i.Length;mtime=([DateTimeOffset]\$i.LastWriteTimeUtc).ToUnixTimeSeconds()}}); ConvertTo-Json -InputObject \$r -Compress")" || Die 'cannot inventory pre-existing guest dumps'
 # Exactly one JSON document: null (no dump) is recorded as []; otherwise an array of {path, size, mtime} records.
 inventory="$(jq -cse 'select(length == 1) | .[0] | if . == null then [] else . end | select(type == "array" and all(.[]; (.path|type)=="string" and (.size|type)=="number" and (.mtime|type)=="number"))' <<<"${inventory}")" || Die 'guest dump inventory is invalid'
