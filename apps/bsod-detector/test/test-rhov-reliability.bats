@@ -419,3 +419,15 @@ RunWatcher() {
   grep -q 'extract--guest-os--crash-info.sh' "$hostDir/watch-crash.sh"
   grep -q 'exec-crash' "$REPO_ROOT/src/scripts/crash-injector/trigger-bsod-intentional.sh"
 }
+
+@test 'guest validator is read-only: no download, staging, registry write or reboot code' {
+  typeset validator="$REPO_ROOT/src/scripts/guest/validate-crash-settings.ps1"
+  [ -r "$validator" ]
+  [ ! -e "$REPO_ROOT/src/scripts/guest/configure-dumps.ps1" ]
+  # PowerShell names are case-insensitive, so the guard is too.
+  typeset pattern='sysinternals|HttpWebRequest|WebClient|Invoke-WebRequest|Invoke-RestMethod|'
+  pattern+='Start-BitsTransfer|Expand-Archive|Set-Item|New-Item|Remove-Item|Copy-Item|Move-Item|Rename-Item|'
+  pattern+='Set-Content|Add-Content|Out-File|Set-CimInstance|Invoke-CimMethod|Set-WmiInstance|Invoke-WmiMethod|'
+  pattern+='fsutil|reg add|\.SetValue\(|Restart-Computer|Stop-Computer|shutdown|Start-Process|Invoke-Expression|msiexec'
+  [ "$(grep -ciE "$pattern" "$validator" || true)" -eq 0 ]
+}
