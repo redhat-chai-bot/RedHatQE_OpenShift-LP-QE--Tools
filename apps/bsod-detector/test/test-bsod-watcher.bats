@@ -1,8 +1,9 @@
 #!/usr/bin/env bats
 # bsod-watcher.sh, offline: the watcher's own functions run here against a fake clock and mocked commands; no cluster, VM, crash
 # trigger or memory dump is involved. Covered: the crash response from the dump monitor to the evidence summary (CrashResponse and
-# StopVMAndRecover, with mocked `oc`, `virtctl`, extractor and summary writer, including the 10s stabilization pause), the memory
-# dump download and the cleanup of the VirtualMachineExport the run created (DownloadMemoryDump), and the --help and
+# StopVMAndRecover, with mocked `oc`, `virtctl`, extractor and summary writer, including the 10s stabilization pause, the bounded
+# extraction and the read-only check of the archive it must leave, run by the real reliability.py on tiny dummy archives), the
+# memory dump download and the cleanup of the VirtualMachineExport the run created (DownloadMemoryDump), and the --help and
 # unknown-argument handling of the script itself. The startup and arming tests run the whole script instead, with mocked commands
 # and the real 1 s pause of Arm: without bridge--host-guest.py next to it the watcher stops before any command; with it, the
 # arming ping runs the bridge on the target of synthetic preflight metadata and the watcher stops before it arms. They use copies
@@ -18,6 +19,7 @@ setup() {
   # A client that escaped the mocks would find no cluster: neither a kubeconfig nor the in-cluster settings of a pod.
   export KUBECONFIG="${BATS_TMPDIR}/no-kubeconfig"; unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
   REAL_TIMEOUT="$(command -v timeout)"; export REAL_TIMEOUT
+  REAL_PYTHON="$(command -v python3)"; export REAL_PYTHON
   mkdir -p "${MOCK_BIN}" "${MOCK_DIR}"
   # The watcher ends by calling Main unconditionally, so load everything before its traps: settings and functions only. Xtrace is
   # left out to keep the output readable; the option line is the only other change.
@@ -59,11 +61,16 @@ exec "${REAL_TIMEOUT}" "$@"
 EOF
   cat > "${MOCK_BIN}/python3" <<'EOF'
 #!/usr/bin/env bash
-# Mock python3: only the evidence summary writer is expected; nothing is executed.
+# Mock python3: the evidence summary writer is only recorded; the read-only archive check of a dummy archive runs the real
+# reliability.py (linked into MOCK_DIR/host). Anything else is unexpected.
 set -euo pipefail; shopt -s inherit_errexit
 printf 'python3 %s\n' "$*" >> "${MOCK_DIR}/calls"
-[[ "${1:-}" == "${MOCK_DIR}/host/reliability.py" && "${2:-}" == write-summary ]] ||
-    { printf '%s\n' "$*" >> "${MOCK_DIR}/unexpected"; exit 97; }
+[[ "${1:-}" == "${MOCK_DIR}/host/reliability.py" ]] || { printf '%s\n' "$*" >> "${MOCK_DIR}/unexpected"; exit 97; }
+case "${2:-} ${3:-} ${4:-} ${5:-}" in
+  ('write-summary '*) ;;
+  ("validate-artifact --type archive --path") exec "${REAL_PYTHON}" -B "$@";;
+  (*) printf '%s\n' "$*" >> "${MOCK_DIR}/unexpected"; exit 97;;
+esac
 true
 EOF
   cat > "${MOCK_BIN}/recovery/oc" <<'EOF'
@@ -120,12 +127,29 @@ exit "${MOCK_DOWNLOAD_STATUS:?}"
 EOF
   cat > "${MOCK_DIR}/host/extract--guest-os--crash-info.sh" <<'EOF'
 #!/usr/bin/env bash
-# Mock offline extractor: records its arguments, reports its exit status on STDERR and exits with MOCK_EXTRACT_STATUS.
+# Mock offline extractor: records its arguments, sleeps MOCK_EXTRACT_SLEEP seconds, writes the dummy archive MOCK_EXTRACT_ARCHIVE
+# names into the run directory with `tar zc -C <dir> ./` as the real extractor does (complete: a page file copy and both EVTX
+# logs; partial: no System.evtx; corrupt: not a gzip stream; two: two archives; none), reports its exit status on STDERR and
+# exits with MOCK_EXTRACT_STATUS.
 set -euo pipefail; shopt -s inherit_errexit
+typeset tree="${MOCK_DIR}/extract-tree" archive="${MOCK_DIR}/out/guest-fs--crash-info--sda3.tgz"
 printf 'extract %s\n' "$*" >> "${MOCK_DIR}/calls"
+sleep "${MOCK_EXTRACT_SLEEP:-0}"
+rm -rf "${tree}"; mkdir -p "${tree}/Windows/System32/winevt/Logs"
+printf 'synthetic page file copy' > "${tree}/MEMORY.DMP"
+printf 'ElfFile\000synthetic' > "${tree}/Windows/System32/winevt/Logs/System.evtx"
+printf 'ElfFile\000synthetic' > "${tree}/Windows/System32/winevt/Logs/Application.evtx"
+case "${MOCK_EXTRACT_ARCHIVE:-complete}" in
+  (complete) tar zc -C "${tree}/" ./ > "${archive}";;
+  (partial) rm "${tree}/Windows/System32/winevt/Logs/System.evtx"; tar zc -C "${tree}/" ./ > "${archive}";;
+  (corrupt) printf 'not a gzip stream' > "${archive}";;
+  (two) tar zc -C "${tree}/" ./ > "${archive}"; tar zc -C "${tree}/" ./ > "${archive%sda3.tgz}sda2.tgz";;
+  (none) ;;
+esac
 echo "mock extractor: exiting with status ${MOCK_EXTRACT_STATUS:?}" >&2
 exit "${MOCK_EXTRACT_STATUS}"
 EOF
+  ln -s "${REPO_ROOT}/src/scripts/host/reliability.py" "${MOCK_DIR}/host/reliability.py"
   cat > "${MOCK_BIN}/arm/bridge" <<'EOF'
 #!/usr/bin/env bash
 # Bridge stand-in, run by the python3 mock below for `python3 .../bridge--host-guest.py`: accepts only `ping`, records it in
@@ -249,6 +273,7 @@ scriptDir="${MOCK_DIR}/host"
 cfgArr[ns]=synthetic-ns; cfgArr[vm]=synthetic-vm
 metaArr[launcherPod]=virt-launcher-synthetic; metaArr[guestPvc]=synthetic-pvc; metaArr[memoryDumpPvc]=synthetic-memdump-pvc
 runId=synthetic-run; outDir="${MOCK_DIR}/out"; metadataFile="${outDir}/recovery-metadata.json"
+runDir="${MOCK_DIR}/rundir"; mkdir -p "${runDir}"
 stageErrors="${outDir}/stage-errors.jsonl"; pipelineLog="${outDir}/watcher.log"
 mkdir -p "${outDir}"; : > "${stageErrors}"; : > "${pipelineLog}"
 : > "${MOCK_DIR}/calls"; : > "${MOCK_DIR}/clock"; : > "${MOCK_DIR}/timeout-calls"
@@ -265,11 +290,16 @@ EOF
 }
 
 # RunResponse EXTRACT_STATUS FUNCTION ARG...: runs the watcher function with the stop and recovery mocks and that extractor exit
-# status; its output is printed so that a failing test shows the watcher log.
+# status; extractArchive (default complete), extractSleep (default 0) and recoveryTimeout (default: the watcher's own) select the
+# mock extractor's archive, its delay and BSOD_DET__TIMEOUT__RECOVERY. Its output is printed so that a failing test shows the
+# watcher log.
 RunResponse() {
   typeset extractStatus="${1:?}"; (($#)) && shift
+  typeset -a envArr=(MOCK_EXTRACT_STATUS="${extractStatus}" MOCK_EXTRACT_ARCHIVE="${extractArchive:-complete}"
+    MOCK_EXTRACT_SLEEP="${extractSleep:-0}")
+  [[ -z "${recoveryTimeout:-}" ]] || envArr+=(BSOD_DET__TIMEOUT__RECOVERY="${recoveryTimeout}")
   rm -f "${MOCK_DIR}/result" "${MOCK_DIR}/unexpected"
-  run env MOCK_EXTRACT_STATUS="${extractStatus}" bash "${driver}" recovery "$@"
+  run env "${envArr[@]}" bash "${driver}" recovery "$@"
   printf '%s\n' "${output}"
   true
 }
@@ -419,30 +449,87 @@ AssertBridgePing() {
   [ "$(<"${MOCK_DIR}/clock")" = 'sleep 10 now=10' ]
   [ "$(head -n 1 "${MOCK_DIR}/calls")" = 'virtctl stop synthetic-vm -n synthetic-ns' ]
   [ "$(grep -c '^oc ' "${MOCK_DIR}/calls")" -eq 3 ]
-  # The extractor gets the run metadata; after the pause, the summary writer runs with the summary contract arguments.
+  # The extractor gets the run metadata within its 3600 s default bound; the archive it wrote passes the read-only check;
+  # after the pause, the summary writer runs with the summary contract arguments.
+  typeset archive="${MOCK_DIR}/out/guest-fs--crash-info--sda3.tgz"
   typeset -a summaryArgArr=(--out "${MOCK_DIR}/out" --stage-errors "${MOCK_DIR}/out/stage-errors.jsonl" --mode natural-rhov
     --vm synthetic-vm --namespace synthetic-ns --run-id synthetic-run --filename evidence-summary.json)
-  [ "$(tail -n 3 "${MOCK_DIR}/calls")" = "$(printf '%s\n' "extract --metadata ${MOCK_DIR}/out/recovery-metadata.json" \
+  [ "$(tail -n 4 "${MOCK_DIR}/calls")" = "$(printf '%s\n' "extract --metadata ${MOCK_DIR}/out/recovery-metadata.json" \
+    "python3 ${MOCK_DIR}/host/reliability.py validate-artifact --type archive --path ${archive}" \
     'sleep 10' "python3 ${MOCK_DIR}/host/reliability.py write-summary ${summaryArgArr[*]}")" ]
+  typeset extractCall="--signal=TERM --kill-after=5 3600 ${MOCK_DIR}/host/extract--guest-os--crash-info.sh"
+  extractCall+=" --metadata ${MOCK_DIR}/out/recovery-metadata.json"
+  grep -qxF -- "${extractCall}" "${MOCK_DIR}/timeout-calls"
+  [ "$(grep -c -- '^--signal=TERM --kill-after=5 900 python3 ' "${MOCK_DIR}/timeout-calls")" -eq 2 ]
   [ ! -s "${MOCK_DIR}/out/stage-errors.jsonl" ]
   grep -q 'guest PVC synthetic-pvc Bound; starting the offline extraction$' "${MOCK_DIR}/out/watcher.log"
+  grep -q 'extraction archive guest-fs--crash-info--sda3.tgz is complete$' "${MOCK_DIR}/out/watcher.log"
   grep -q 'waiting for recovery artifacts to stabilize\.\.\.$' "${MOCK_DIR}/out/watcher.log"
 }
 
-@test 'watcher recovery: a failed extractor skips the pause, still gets the evidence summary and the watcher exits 1' {
-  RunResponse 3 StopVMAndRecover
-  [ "${status}" -eq 1 ]
+# AssertRecoveryFailed STATUS MESSAGE: the watcher exited with STATUS 1 without the stabilization pause, recorded MESSAGE as its
+# only stage error (stage `recovery`) and still wrote the evidence summary, which therefore cannot report success.
+AssertRecoveryFailed() {
+  [ "${1:?}" -eq 1 ]
   [ ! -e "${MOCK_DIR}/unexpected" ]
   [ "$(<"${MOCK_DIR}/result")" = 'status=1 end=0' ]
   [ ! -s "${MOCK_DIR}/clock" ]
-  [ "$(grep -c '^sleep ' "${MOCK_DIR}/calls")" -eq 0 ]
   [ "$(grep -c '^extract ' "${MOCK_DIR}/calls")" -eq 1 ]
-  [ "$(grep -c '^python3 ' "${MOCK_DIR}/calls")" -eq 1 ]
   [ "$(tail -n 1 "${MOCK_DIR}/calls" | cut -d ' ' -f 1-3)" = "python3 ${MOCK_DIR}/host/reliability.py write-summary" ]
-  # Current behaviour, unchanged here: the extractor's own output in watcher.log explains the failure and the watcher adds no stage
-  # error of its own.
+  [ "$(jq -sc 'map([.stage, .error])' "${MOCK_DIR}/out/stage-errors.jsonl")" = \
+    "$(jq -nc --arg m "${2:?}" '[["recovery", $m]]')" ]
+}
+
+@test 'watcher recovery: a failed extractor skips the pause, records a recovery error and still gets the evidence summary' {
+  RunResponse 3 StopVMAndRecover
+  AssertRecoveryFailed "${status}" 'offline extraction failed with status 3 (124: BSOD_DET__TIMEOUT__RECOVERY expired)'
+  [ "$(grep -c '^python3 ' "${MOCK_DIR}/calls")" -eq 1 ]
   grep -q '^mock extractor: exiting with status 3$' "${MOCK_DIR}/out/watcher.log"
-  [ ! -s "${MOCK_DIR}/out/stage-errors.jsonl" ]
+}
+
+@test 'watcher recovery: an extraction that outlasts BSOD_DET__TIMEOUT__RECOVERY is stopped and recorded as a failure' {
+  typeset -i started=SECONDS
+  recoveryTimeout=1 extractSleep=30 RunResponse 0 StopVMAndRecover
+  AssertRecoveryFailed "${status}" 'offline extraction failed with status 124 (124: BSOD_DET__TIMEOUT__RECOVERY expired)'
+  # Stopped at the 1 s bound (plus at most the 5 s kill grace), not after the extractor's 30 s.
+  [ "$((SECONDS - started))" -lt 15 ]
+  grep -qF -- "--signal=TERM --kill-after=5 1 ${MOCK_DIR}/host/extract--guest-os--crash-info.sh" "${MOCK_DIR}/timeout-calls"
+  [ "$(grep -c '^python3 ' "${MOCK_DIR}/calls")" -eq 1 ]
+}
+
+@test 'watcher recovery: success without one complete new archive is a failure, and the rejected file is kept' {
+  typeset archive="${MOCK_DIR}/out/guest-fs--crash-info--sda3.tgz" item='' message=''
+  typeset -a caseArr=(
+    'none|offline extraction wrote 0 new guest-fs--crash-info archives, expected 1'
+    'two|offline extraction wrote 2 new guest-fs--crash-info archives, expected 1'
+    'partial|extraction archive guest-fs--crash-info--sda3.tgz failed the read-only check (status 1): '
+    'corrupt|extraction archive guest-fs--crash-info--sda3.tgz failed the read-only check (status 1): '
+    'stale|offline extraction wrote 0 new guest-fs--crash-info archives, expected 1'
+  )
+  for item in "${caseArr[@]}"; do
+    echo "case: ${item%%|*}"
+    rm -f "${MOCK_DIR}/out"/guest-fs--crash-info--*.tgz
+    extractArchive="${item%%|*}"
+    if [[ "${extractArchive}" == stale ]]; then
+      # A complete archive left by an earlier extraction does not count for this one, which writes none.
+      extractArchive=complete RunResponse 0 StopVMAndRecover
+      touch -d '1 hour ago' "${archive}"
+      extractArchive=none
+    fi
+    RunResponse 0 StopVMAndRecover
+    message="${item#*|}"
+    if [[ "${message}" == *': ' ]]; then
+      [ "${status}" -eq 1 ]
+      [ "$(jq -sc 'map(.stage)' "${MOCK_DIR}/out/stage-errors.jsonl")" = '["recovery"]' ]
+      jq -e --arg m "${message}" '.error | startswith($m) and contains("archive[")' \
+        "${MOCK_DIR}/out/stage-errors.jsonl" >/dev/null
+      [ ! -e "${MOCK_DIR}/unexpected" ]; [ ! -s "${MOCK_DIR}/clock" ]
+    else
+      AssertRecoveryFailed "${status}" "${message}"
+    fi
+    # Nothing the extractor or an earlier run wrote is deleted.
+    if [[ "${item%%|*}" != none ]]; then [ -s "${archive}" ]; fi
+  done
 }
 
 @test 'watcher CLI: --help prints the usage, accepts --no-restart and leaves unrelated file.0x files alone' {

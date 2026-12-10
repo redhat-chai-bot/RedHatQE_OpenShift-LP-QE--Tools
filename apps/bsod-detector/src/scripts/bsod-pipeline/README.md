@@ -95,8 +95,10 @@ of those steps ends within 95 seconds (its timeout plus a 5-second kill grace).
   libvirt definition. A failure only leaves a `WARN:` line in the trace.
 - On a detected crash the watcher captures a screenshot, writes a memory dump to the memory-dump PVC and downloads it
   through a VirtualMachineExport (deleted afterwards), stops the VM and extracts guest files offline through a
-  `virtctl guestfs` helper Pod. The watcher never restarts the VM, so it is left Stopped; the runner never
-  starts it. If detection is ambiguous or a capture step fails, the watcher exits without stopping the VM.
+  `virtctl guestfs` helper Pod, within `BSOD_DET__TIMEOUT__RECOVERY` (default 3600 s). A run passes only if the
+  extraction leaves one complete new `guest-fs--crash-info--<partition>.tgz`. The watcher never restarts the VM, so it
+  is left Stopped; the runner never starts it. If detection is ambiguous or a capture step fails, the watcher exits
+  without stopping the VM.
 - If no crash happens before `BSOD_DET__ARMED__TIMEOUT`, the run fails (exit status 1) and the VM is not stopped.
 
 ## Artifacts

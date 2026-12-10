@@ -15,7 +15,7 @@ component pull requests into one change against `feat/add-bsod-detector`:
 | #57 | `src/data/crash-control.json`: `DedicatedDumpFile` must be absent; the page file is a `C:` entry of at least RAM + 257 MB. |
 | #8 | `src/scripts/guest/validate-crash-settings.ps1`, a read-only crash-settings check that replaces `configure-dumps.ps1`. |
 | #39 | `src/scripts/host/preflight-rhov.sh`: runs that check, accepts a plain evidence directory with a free-space floor, checks the `pods/portforward` permission and keeps the digest-pinned recovery image. It installs nothing on the guest: an unresponsive QEMU guest agent now stops the run instead of being installed. |
-| #38 | `src/scripts/host/reliability.py`: simplified artifact validators (PNG screenshots, PAGEDU64 dumps of at least 0x2000 bytes, KubeVirt ELF memory archives). The commands the scripts use are unchanged; the unused `progress-sequence` is removed. The evidence summary requires only what a run produces (`natural-rhov`: screenshot, memory, log, json): no loose EVTX file, checksum manifest or stage result such as `events.json` or `parse-dump-header.json`. |
+| #38 | `src/scripts/host/reliability.py`: simplified artifact validators (PNG screenshots, PAGEDU64 dumps of at least 0x2000 bytes, KubeVirt ELF memory archives). The commands the scripts use are unchanged; the unused `progress-sequence` is removed. The evidence summary requires only what a run produces (`natural-rhov`: screenshot, memory, log, json and the offline extraction archive, checked without extracting it): no loose EVTX file, checksum manifest or stage result such as `events.json` or `parse-dump-header.json`. |
 | #36 | `src/scripts/host/collect-host-signals.sh`: simplified host-signal parser with the same options. |
 
 The legacy standalone watcher is removed: `bsod-watcher.sh` is the only watcher, and the tests that covered the old one
@@ -86,7 +86,7 @@ By default, a run writes under `${HOME}/bsod-evidence/` (created when missing); 
 | `domain-bsod.xml` | ~14 KB | At BSOD (VM frozen) | `bsod-watcher.sh` → `virsh dumpxml` inside virt-launcher | Complete libvirt XML at crash time — CPU, memory, disks, devices. Richer than `oc get vmi -o yaml` |
 | `launcher-compute.log` | ~100–200 KB | At BSOD (VM frozen) | `bsod-watcher.sh` → `oc logs` on virt-launcher | Raw QEMU/KVM compute logs — split-lock traps, KVM internal errors, device events |
 | `host-signals.json` | ~1.3 KB | At BSOD (VM frozen) | `bsod-watcher.sh` → `collect-host-signals.sh` | Parsed from `launcher-compute.log` — split-lock count, KVM error count, Hyper-V feature states (tlbflush/ipi/vapic/spinlocks/synictimer), risk assessment |
-| `guest-fs--crash-info--<partition>.tgz` | varies | After VM stopped | `extract--guest-os--crash-info.sh` | Recursive source-to-destination mapping: raw pagefile.sys bytes stored as MEMORY.DMP plus EVTX files; no conversion, loose outputs or automatic unpacking |
+| `guest-fs--crash-info--<partition>.tgz` | varies | After VM stopped | `extract--guest-os--crash-info.sh` | Recursive source-to-destination mapping: raw pagefile.sys bytes stored as MEMORY.DMP plus EVTX files; no conversion, loose outputs or automatic unpacking. Required: the watcher and the evidence summary accept only a complete gzip tar with all three files (EVTX signatures checked), read without extracting it |
 | `stage-errors.jsonl` | 0 B (success) | Throughout | `bsod-watcher.sh` | Watcher stage failures. Extraction does not append entries; native extraction output is inherited by the watcher log. |
 | `evidence-summary.json` | ~3 KB | End of pipeline | `bsod-watcher.sh` → `reliability.py write-summary` | Final pipeline verdict: `ok: true/false`, missing artifact types, invalid artifacts |
 | `watcher.log` | ~100–120 KB | Throughout | `bsod-watcher.sh` | Full timestamped execution trace of the entire pipeline |
@@ -912,6 +912,7 @@ apps/bsod-detector/
 | `BSOD_DET__SNAPSHOT__CLASS` | No | — | Storage snapshot class |
 | `BSOD_DET__MEMORY__DUMP_PVC` | No | — | Memory dump PVC name |
 | `BSOD_DET__READY__TIMEOUT` | No | `300` | Watcher readiness timeout |
+| `BSOD_DET__TIMEOUT__RECOVERY` | No | `3600` | Seconds the watcher allows the offline extraction; a timeout is recorded as a `recovery` stage error and fails the run |
 | `BSOD_DET__PREFLIGHT__TIMEOUT` | No | `1800` | Timeout of the whole preflight run in `bsod-runner.sh`; a watcher that runs preflight itself defaults to `300` |
 | `BSOD_DET__GUEST_FS__CTR_IMG` | No | Pinned nightly tag | `virtctl guestfs` image; no legacy fallback |
 | `BSOD_DET__RECOVERY__IMAGE` | No | Unset or empty: `quay.io/konveyor/oadp-vmfr-access:latest` resolved to its digest once per run | Digest-pinned recovery image, used as given without a lookup |

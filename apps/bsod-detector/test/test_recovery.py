@@ -21,13 +21,17 @@ dfltImg = 'quay.io/kubevirt/libguestfs-tools:20261112_5c3989e66e'
 
 def WatcherDispatchCommand(watcherDir=hostDir):
     '''
-    Return a bash script that runs the extractor exactly as bsod-watcher.sh StopVMAndRecover does, with both lines
-    taken verbatim from the shipped watcher. The script reads scriptDir, metadataFile and pipelineLog from $1-$3.
+    Return a bash script that runs the extractor exactly as bsod-watcher.sh StopVMAndRecover does: its RunTimed helper,
+    the extractor path and the bounded call are taken verbatim from the shipped watcher, with the default extraction
+    bound. The script reads scriptDir, metadataFile and pipelineLog from $1-$3.
     '''
     watcher = (watcherDir / 'bsod-watcher.sh').read_text()
     lines = {
+        'runTimed': r'^(function RunTimed \(\) \{ .* \})$',
         'recoveryBin': r'^ *typeset recoveryBin="(\$\{scriptDir\}/extract--guest-os--crash-info\.sh)"$',
-        'dispatch': r'^ *("\$\{recoveryBin\}" --metadata "\$\{metadataFile\}" >>"\$\{pipelineLog\}" 2>&1) \|\| Fatal$',
+        'dispatch': r'^ *(RunTimed "\$\{cfgArr\[recoveryTimeout\]\}" "\$\{recoveryBin\}"'
+                    r' --metadata "\$\{metadataFile\}" >>"\$\{pipelineLog\}" 2>&1) \|\|$',
+        'recoveryTimeout': r'^ *\[recoveryTimeout\]="\$\{BSOD_DET__TIMEOUT__RECOVERY:-([1-9][0-9]*)\}"',
     }
     found = {}
     for (name, pattern) in lines.items():
@@ -35,10 +39,11 @@ def WatcherDispatchCommand(watcherDir=hostDir):
         if len(matches) != 1:
             raise AssertionError(f'bsod-watcher.sh: expected one {name} line of its extractor call, found {len(matches)}')
         found[name] = matches[0]
-    recoveryBin, dispatch = found['recoveryBin'], found['dispatch']
     return ('set -euxo pipefail; shopt -s inherit_errexit\n'
             'typeset scriptDir="${1}" metadataFile="${2}" pipelineLog="${3}"\n'
-            f'typeset recoveryBin="{recoveryBin}"\n' + dispatch + '\n')
+            f'typeset -A cfgArr=([recoveryTimeout]={found["recoveryTimeout"]})\n'
+            f'{found["runTimed"]}\n'
+            f'typeset recoveryBin="{found["recoveryBin"]}"\n' + found['dispatch'] + '\n')
 
 mockOC = r'''
 import json, os, signal, subprocess, sys, time

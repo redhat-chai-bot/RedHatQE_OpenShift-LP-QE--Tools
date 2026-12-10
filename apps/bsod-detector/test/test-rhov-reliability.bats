@@ -749,6 +749,8 @@ RunStubPassivePreflight() {
   grep -qE 'virtctl vnc screenshot .* --file=' "$watcher"
   grep -qE 'virtctl memory-dump get .* --claim-name=' "$watcher"
   grep -qE 'virtctl vmexport download .* --output ' "$watcher"
-  # The offline extractor gets only the preflight metadata.
-  grep -qxF '    "${recoveryBin}" --metadata "${metadataFile}" >>"${pipelineLog}" 2>&1 || Fatal' "$watcher"
+  # The offline extractor gets only the preflight metadata, within the extraction bound.
+  # shellcheck disable=SC2016 # The watcher's ${...} text is matched literally, so single quotes are intended.
+  grep -qxF -- "$(printf '%s' '    RunTimed "${cfgArr[recoveryTimeout]}" "${recoveryBin}" --metadata' \
+    ' "${metadataFile}" >>"${pipelineLog}" 2>&1 ||')" "$watcher"
 }

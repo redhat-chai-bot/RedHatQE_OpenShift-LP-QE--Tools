@@ -4,17 +4,24 @@ import json
 import pytest
 
 from bsod_fixtures import GUARD_FIXTURES
-from bsod_fixtures.artifacts import EvtxBytes, MemoryTargzBytes, PngBytes
+from bsod_fixtures.artifacts import (
+    EXTRACTION_SYSTEM_EVTX,
+    EvtxBytes,
+    ExtractionArchiveBytes,
+    MemoryTargzBytes,
+    PngBytes,
+)
 
 pytestmark = pytest.mark.usefixtures(*GUARD_FIXTURES)
 
-# One valid artifact per kind natural-rhov (the passive watcher's summary) requires: what a real run writes. No loose
-#   EVTX file, checksum manifest or stage result is required.
+# One valid artifact per kind natural-rhov (the passive watcher's summary) requires: what a real run writes, including
+#   the offline extraction archive. No loose EVTX file, checksum manifest or stage result is required.
 NATURAL_ARTIFACTS = {
     'screenshot': ('bsod-screenshot.png', PngBytes()),
     'memory': ('vm-memory.elf.tar.gz', MemoryTargzBytes()),
     'log': ('watcher.log', 'watcher armed\n'),
     'json': ('recovery-metadata.json', '{"runId": "fixture-run-001"}'),
+    'archive': ('guest-fs--crash-info--sda3.tgz', ExtractionArchiveBytes()),
 }
 # Optional kinds: written by some runs (or by hand), never required, validated when present.
 EVTX_ARTIFACT = ('System.evtx', EvtxBytes())
@@ -82,6 +89,20 @@ def test_WriteSummary_ListsEachMissingRequiredKind(fxtRunReliability, fxtArtifac
     WriteNaturalEvidence(fxtArtifacts, (missingKind,))
     (status, summary) = Summarize(fxtRunReliability, fxtArtifacts.root, 'natural-rhov')
     assert (status, summary['ok'], summary['missingRequiredArtifactTypes']) == (1, False, [missingKind])
+
+
+@pytest.mark.parametrize('partialArchive', [
+    pytest.param(ExtractionArchiveBytes({EXTRACTION_SYSTEM_EVTX: EvtxBytes()}), id='missing-members'),
+    pytest.param(ExtractionArchiveBytes()[:-40], id='truncated'),
+])
+def test_WriteSummary_NaturalModeRejectsAPartialExtractionArchive(fxtRunReliability, fxtArtifacts, partialArchive):
+    WriteNaturalEvidence(fxtArtifacts)
+    archiveName = NATURAL_ARTIFACTS['archive'][0]
+    fxtArtifacts.Write(archiveName, partialArchive)
+    (status, summary) = Summarize(fxtRunReliability, fxtArtifacts.root, 'natural-rhov')
+    # The only archive is invalid, so the required kind is missing and the summary fails; the file stays listed.
+    assert (status, summary['ok'], summary['missingRequiredArtifactTypes']) == (1, False, ['archive'])
+    assert [record['path'] for record in summary['invalidArtifacts']] == [archiveName]
 
 
 @pytest.mark.parametrize('case', [

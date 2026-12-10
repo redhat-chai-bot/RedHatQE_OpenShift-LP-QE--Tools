@@ -62,6 +62,34 @@ def MemoryTargzBytes(members=('vm.memory.dump',), payload: bytes | None = None) 
     return stream.getvalue()
 
 
+# Member paths of the offline extraction archive, as extract--guest-os--crash-info.sh lays them out.
+EXTRACTION_MEMORY = 'MEMORY.DMP'
+EXTRACTION_SYSTEM_EVTX = 'Windows/System32/winevt/Logs/System.evtx'
+EXTRACTION_APPLICATION_EVTX = 'Windows/System32/winevt/Logs/Application.evtx'
+
+
+def ExtractionArchiveBytes(files: dict[str, bytes] | None = None, *, prefix: str = './',
+                           links: tuple[str, ...] = ()) -> bytes:
+    '''
+    A gzip tar laid out like the offline extraction archive (`tar zc -C <dir> ./`): `files` maps member paths (under
+    `prefix`) to content, by default a page file copy and both EVTX logs; each name in `links` is added as a symlink.
+    '''
+    if files is None:
+        files = {EXTRACTION_MEMORY: b'synthetic page file copy', EXTRACTION_SYSTEM_EVTX: EvtxBytes(),
+                 EXTRACTION_APPLICATION_EVTX: EvtxBytes()}
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+        for (name, data) in files.items():
+            info = tarfile.TarInfo(prefix + name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+        for name in links:
+            info = tarfile.TarInfo(prefix + name)
+            (info.type, info.linkname) = (tarfile.SYMTYPE, 'target')
+            archive.addfile(info)
+    return buffer.getvalue()
+
+
 def EvtxBytes(size: int = 4096) -> bytes:
     '''An EVTX file header: the ElfFile magic followed by zeros up to `size`.'''
     return (b'ElfFile\x00' + bytes(size))[:size]

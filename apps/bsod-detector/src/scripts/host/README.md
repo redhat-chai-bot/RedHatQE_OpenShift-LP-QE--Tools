@@ -44,6 +44,10 @@ runs `preflight-rhov.sh` itself. Run `bsod-watcher.sh --help` for the options.
 - Captures `domain-bsod.xml`, a screenshot, the KubeVirt memory dump (downloaded with `--port-forward` through a
   VirtualMachineExport it creates and then deletes by name and UID) and host signals, monitors dump write progress, stops the
   VM and runs `extract--guest-os--crash-info.sh --metadata`. It never restarts the VM.
+- The extraction is bounded by `BSOD_DET__TIMEOUT__RECOVERY` (default 3600 s). A failed or timed-out extraction, or one
+  that returns success without exactly one new `guest-fs--crash-info--<partition>.tgz` that passes the read-only archive
+  check (`reliability.py validate-artifact --type archive`), is recorded as a `recovery` stage error, so the summary and
+  the run fail; any archive is left in place.
 - `BSOD_DET__TIMEOUT__ARMED` (or the legacy `BSOD_DET__ARMED__TIMEOUT`) must be set; `bsod-runner.sh` sets it.
 - Output in the run directory: `watcher.log`, `stage-errors.jsonl`, `domain-bsod.xml`, `bsod-screenshot.png`,
   `vm-memory.elf.tar.gz`, `launcher-compute.log`, `host-signals.json`, the extractor's archive and
@@ -245,7 +249,7 @@ upstream's 500s Pending limit).
 - Probe each NTFS partition with readonly `guestfish -ra /dev/vda ... mount-ro ... ls /Windows`; failed probes continue to the next partition. `set-program virt-sh` sets an informative name, not a different executable.
 - Iterate `fileArr` original keys, default empty mappings to the source path, normalize file/directory trailing slashes and anchor each final destination under the helper temporary directory. Recursively `copy-out` to the destination parent inside a subshell retaining `exec -a virt-sh`; then rename the source basename with native `mv -T` when necessary. A failed copy stops that helper Bash before rename and the outer loop continues independently. Each copy starts a separate guestfish session; the parent helper Bash survives the subshell exec to rename and reach its final `true`.
 - Test `/tmp/bsod--guest-files--<epoch>/` inside the helper, then stream helper `tar zc` to runner `guest-fs--crash-info--<partition>.tgz` and stop scanning partitions. The temporary name has no PID suffix. Directory existence does not prove any file copied: all failed copies can leave an empty archive. Tar failure can leave partial archive bytes on the runner; no transactional cleanup is claimed.
-- Archive-only output has no loose EVTX or implicit unpacking. The extractor final validator is commented out, so missing/empty archives can return zero. The separate watcher `natural-rhov` summary does not require loose EVTX files, a checksum manifest or a stage result. The extractor no longer generates JSON or checksums.
+- Archive-only output has no loose EVTX or implicit unpacking. The extractor final validator is commented out, so missing/empty archives can return zero. The separate watcher `natural-rhov` summary does not require loose EVTX files, a checksum manifest or a stage result; it requires the archive, which the watcher and the summary check read-only (a complete gzip tar with `MEMORY.DMP` and both EVTX logs). The extractor no longer generates JSON or checksums.
 - Do not invoke the commented final `reliability.py write-summary` call or write a fresh `extraction-summary.json`
 
 **Output structure**:
@@ -300,7 +304,7 @@ guest-fs--crash-info--<partition>.tgz  (archive members: Windows/System32/winevt
 **Commands**:
 - `decision` — crash capture decision from QGA misses + domstate + pvpanic
 - `progress-step` — advance dump write progress state machine
-- `validate-artifact` — check individual file format (screenshot/memory/dump/evtx/json)
+- `validate-artifact` — check individual file format (screenshot/memory/dump/evtx/json/log/archive)
 - `write-summary` — generate extraction-summary.json or evidence-summary.json
 - `map-disk` — map libvirt disk target to VMI PVC
 
@@ -308,7 +312,7 @@ guest-fs--crash-info--<partition>.tgz  (archive members: Windows/System32/winevt
 
 | Mode | Required types |
 |---|---|
-| `natural-rhov` | screenshot, memory, log, json |
+| `natural-rhov` | screenshot, memory, log, json, archive |
 | `rhov-snapshot-recovery` | memory, json |
 
 No stage result file (such as the obsolete `events.json` or `parse-dump-header.json`) is required or interpreted; a
@@ -448,7 +452,7 @@ Output, when its stage succeeds: `guest-fs--crash-info--<partition>.tgz`. It may
 
 | Mode | Required artifact types |
 |------|------------------------|
-| `natural-rhov` | screenshot, memory, log, json |
+| `natural-rhov` | screenshot, memory, log, json, archive |
 | `rhov-snapshot-recovery` | memory, json |
 
 Neither mode requires a loose EVTX file, a checksum manifest or a stage result; any other mode fails the summary as

@@ -48,7 +48,7 @@ Arguments after the script name go to pytest:
 
 | File | Covers |
 |---|---|
-| `test--artifacts.py` | `Classify`, `ArtifactType`, `validate-artifact` output and `Sha256File` on synthetic PNG, dump, ELF, tar.gz, EVTX, JSON and log files |
+| `test--artifacts.py` | `Classify`, `ArtifactType`, `validate-artifact` output and `Sha256File` on synthetic PNG, dump, ELF, tar.gz, EVTX, JSON and log files, and the read-only check of the offline extraction archive (complete, partial, empty, unsafe, linked, corrupt and truncated archives, and its member list against the extractor's file map, read as text) |
 | `test--evidence-summary.py` | `write-summary`: required kinds per mode (natural and snapshot recovery; unknown modes are refused), obsolete stage results neither required nor interpreted, checksum manifest (hashes, coverage, malformed, empty and duplicate lines), stage errors, skipped symlinks |
 | `test--decisions.py` | `decision` outcomes and precedence, `AdvanceProgress`, the `progress-step` state file, `ParseDomstats`, and `map-disk` on the shared samples in [`../fixtures/`](../fixtures/) |
 | `test--isolation.py` | The isolation rules below (inert self-tests), and that every fixture is registered |
@@ -86,7 +86,9 @@ code.
   `Popen` recognized as the stand-in and its real backend replaced by a sentinel, and the audit hook is driven by
   synthetic `sys.audit` events (which perform no operation).
 - All inputs are built by [`bsod_fixtures/artifacts.py`](bsod_fixtures/artifacts.py) (headers, chunk CRCs and ELF
-  program headers only) or read from the shared samples in `../fixtures/`.
+  program headers only) or read from the shared samples in `../fixtures/`. The one exception is
+  `src/scripts/host/extract--guest-os--crash-info.sh`, read as text only (never run) to compare its file map with the
+  archive check.
 
 ## Fixtures
 

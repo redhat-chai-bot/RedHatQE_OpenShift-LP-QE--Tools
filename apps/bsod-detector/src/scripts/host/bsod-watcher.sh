@@ -39,12 +39,16 @@ typeset -A cfgArr=(
     [preflightTimeout]="${BSOD_DET__TIMEOUT__PREFLIGHT:-${BSOD_DET__PREFLIGHT__TIMEOUT:-300}}"  # (BSOD_DET__PREFLIGHT__TIMEOUT)
     [captureTimeout]="${BSOD_DET__TIMEOUT__CAPTURE:-${BSOD_DET__CAPTURE__TIMEOUT:-300}}"        # (BSOD_DET__CAPTURE__TIMEOUT)
     [memoryTimeout]="${BSOD_DET__TIMEOUT__MEMORY:-${BSOD_MEMORY_CAPTURE_TIMEOUT:-1800}}"        # (BSOD_MEMORY_CAPTURE_TIMEOUT)
+    [recoveryTimeout]="${BSOD_DET__TIMEOUT__RECOVERY:-3600}"                                    # offline extraction
     # Helper override (tests).
     [hostSignalsBin]="${BSOD_DET__HOST_SIGNALS__BIN:-${scriptDir}/collect-host-signals.sh}"
 )
 # Commands reach the guest only through bridge--host-guest.py next to this script (ValidateTools requires it); PrepareRun exports
 # its target.
 typeset bridgeScript="${scriptDir}/bridge--host-guest.py"
+# Seconds allowed for reliability.py to read the extraction archive, and for the evidence summary, which reads every
+# artifact in full (the memory dump and the archive can each be many GiB).
+typeset -ri evidenceCheckTimeout=900
 
 # Run state, set while the watcher runs.
 typeset -A metaArr=()               # Validated preflight metadata fields.
@@ -73,8 +77,9 @@ function RecordError () {
     Log "ERROR [${stage}]: $*"
 }
 function WriteSummary () {
-    RunTimed 60 python3 "${scriptDir}/reliability.py" write-summary --out "${outDir}" --stage-errors "${stageErrors}" \
-        --mode "${cfgArr[summaryMode]}" --vm "${cfgArr[vm]}" --namespace "${cfgArr[ns]}" --run-id "${runId}" --filename evidence-summary.json
+    RunTimed "${evidenceCheckTimeout}" python3 "${scriptDir}/reliability.py" write-summary --out "${outDir}" \
+        --stage-errors "${stageErrors}" --mode "${cfgArr[summaryMode]}" --vm "${cfgArr[vm]}" \
+        --namespace "${cfgArr[ns]}" --run-id "${runId}" --filename evidence-summary.json
 }
 function StopProgressMonitor () {
     [[ -n "${progressPid}" ]] || return 0
@@ -159,7 +164,7 @@ function ValidateConfig () {
         Die 'BSOD_DET__TIMEOUT__ARMED (or legacy BSOD_DET__ARMED__TIMEOUT) must be set by the caller, e.g. bsod-runner.sh'
     # Counts and the budgets used in shell arithmetic must be plain positive integers; the preflight and capture budgets only
     # reach timeout(1), which also accepts suffixed durations.
-    for key in interval miss quiesceWait idleSamples armedTimeout memoryTimeout; do
+    for key in interval miss quiesceWait idleSamples armedTimeout memoryTimeout recoveryTimeout; do
         [[ "${cfgArr[${key}]}" =~ ^[1-9][0-9]*$ ]] || Die 'all timeout/count values must be positive integers'
     done
     if [[ -n "${cfgArr[metadata]}" ]]; then
@@ -567,10 +572,35 @@ function StopVMAndRecover () {
     ((SECONDS <= deadline)) || Fatal stop 'VM stop and recovery readiness confirmed only after the 120s deadline'
     Log "VM stopped, virt-launcher pod gone, guest PVC ${metaArr[guestPvc]} Bound; starting the offline extraction"
     [[ -x "${recoveryBin}" ]] || Fatal recovery "recovery script missing: ${recoveryBin}"
-    "${recoveryBin}" --metadata "${metadataFile}" >>"${pipelineLog}" 2>&1 || Fatal
+    # Bounded, so a hung extraction cannot hold the run. Its exit status alone proves nothing (it can return 0
+    # without an archive, or with an empty or partial one), so only a complete archive written by this run counts.
+    : > "${runDir}/extraction-start"
+    RunTimed "${cfgArr[recoveryTimeout]}" "${recoveryBin}" --metadata "${metadataFile}" >>"${pipelineLog}" 2>&1 ||
+        Fatal recovery "offline extraction failed with status $? (124: BSOD_DET__TIMEOUT__RECOVERY expired)"
+    CheckExtractionArchive "${runDir}/extraction-start"
     Log 'waiting for recovery artifacts to stabilize...'
     sleep 10
     WriteSummary
+}
+
+# CheckExtractionArchive MARKER: the run directory must hold exactly one guest-fs--crash-info--<partition>.tgz newer
+# than MARKER (written just before the extraction started), and reliability.py's read-only archive check (it extracts
+# nothing) must accept it; otherwise Fatal. A file the check rejects is left in place for inspection.
+function CheckExtractionArchive () {
+    typeset marker="${1:?}" archive='' result=''
+    typeset -a archiveArr=()
+    for archive in "${outDir}"/guest-fs--crash-info--*.tgz; do
+        if [[ -f "${archive}" && ! -L "${archive}" && "${archive}" -nt "${marker}" ]]; then
+            archiveArr+=("${archive}")
+        fi
+    done
+    ((${#archiveArr[@]} == 1)) ||
+        Fatal recovery "offline extraction wrote ${#archiveArr[@]} new guest-fs--crash-info archives, expected 1"
+    result="$(RunTimed "${evidenceCheckTimeout}" python3 "${scriptDir}/reliability.py" validate-artifact \
+        --type archive --path "${archiveArr[0]}")" ||
+        Fatal recovery "extraction archive ${archiveArr[0]##*/} failed the read-only check (status $?): ${result}"
+    Log "extraction archive ${archiveArr[0]##*/} is complete"
+    true
 }
 
 # ==== Phase: respond (sequence) ====
