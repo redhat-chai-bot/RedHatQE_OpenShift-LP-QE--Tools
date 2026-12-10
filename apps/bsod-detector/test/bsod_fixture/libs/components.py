@@ -13,7 +13,10 @@ from pathlib import Path
 import pytest
 
 APP_DIR = Path(__file__).resolve().parents[3]
+REPO_DIR = APP_DIR.parents[1]
 HOST_DIR = APP_DIR / 'src' / 'scripts' / 'host'
+GUEST_DIR = APP_DIR / 'src' / 'scripts' / 'guest'
+DATA_DIR = APP_DIR / 'src' / 'data'
 SAMPLE_DIR = APP_DIR / 'test' / 'fixtures'
 RELIABILITY_SCRIPT = HOST_DIR / 'reliability.py'
 
