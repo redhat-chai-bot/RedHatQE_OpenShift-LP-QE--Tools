@@ -286,7 +286,7 @@ upstream's 500s Pending limit).
 - Probe each NTFS partition with readonly `guestfish -ra /dev/vda ... mount-ro ... ls /Windows`; failed probes continue to the next partition. `set-program virt-sh` sets an informative name, not a different executable.
 - Iterate `fileArr` original keys, default empty mappings to the source path, normalize file/directory trailing slashes and anchor each final destination under the helper temporary directory. Recursively `copy-out` to the destination parent inside a subshell retaining `exec -a virt-sh`; then rename the source basename with native `mv -T` when necessary. A failed copy stops that helper Bash before rename and the outer loop continues independently. Each copy starts a separate guestfish session; the parent helper Bash survives the subshell exec to rename and reach its final `true`.
 - Test `/tmp/bsod--guest-files--<epoch>/` inside the helper, then stream helper `tar zc` to runner `guest-fs--crash-info--<partition>.tgz` and stop scanning partitions. The temporary name has no PID suffix. Directory existence does not prove any file copied: all failed copies can leave an empty archive. Tar failure can leave partial archive bytes on the runner; no transactional cleanup is claimed.
-- Archive-only output has no loose EVTX or implicit unpacking. The extractor final validator is commented out, so missing/empty archives can return zero. The separate watcher `natural-rhov` validator still requires loose EVTX and can fail on a valid archive. The extractor no longer generates JSON or checksums.
+- Archive-only output has no loose EVTX or implicit unpacking. The extractor final validator is commented out, so missing/empty archives can return zero. The separate watcher `natural-rhov` summary does not require loose EVTX files, a checksum manifest or a stage result; it requires the archive, which it checks read-only (a complete gzip tar with `MEMORY.DMP` and both EVTX logs). The extractor no longer generates JSON or checksums.
 - Do not invoke the commented final `reliability.py write-summary` call or write a fresh `extraction-summary.json`
 
 **Output structure**:
@@ -397,7 +397,7 @@ guest-agent.py <cmd>
 **Commands**:
 - `decision` — crash capture decision from QGA misses + domstate + pvpanic
 - `progress-step` — advance dump write progress state machine
-- `validate-artifact` — check individual file format (screenshot/memory/dump/evtx/json)
+- `validate-artifact` — check individual file format (screenshot/memory/dump/evtx/json/log/archive)
 - `write-summary` — generate extraction-summary.json or evidence-summary.json
 - `map-disk` — map libvirt disk target to VMI PVC
 
@@ -406,8 +406,12 @@ guest-agent.py <cmd>
 | Mode | Required types |
 |---|---|
 | `intentional-rhov` | screenshot, memory, log, json |
-| `natural-rhov` | screenshot, memory, evtx, log, json, checksums |
-| `rhov-snapshot-recovery` | memory, evtx, log, json, checksums |
+| `natural-rhov` | screenshot, memory, log, json, archive |
+| `rhov-snapshot-recovery` | memory, json |
+
+No stage result file (such as `events.json` or `parse-dump-header.json`) is required or interpreted; a checksum
+manifest is verified only when present. Apart from these and the separate `fixture` mode (screenshot, memory, evtx,
+log), a mode is recorded as an `unknown summary mode` stage error and fails the summary.
 
 **Note**: `dump` is not a required type in these modes. The current extractor does not extract dumps; this policy is not a platform-availability guarantee.
 
@@ -661,12 +665,12 @@ guest-agent.py <cmd>
 | `_validate_png()` | Verify PNG signature, chunk CRCs, IHDR, IEND structure |
 | `_validate_ppm()` | Verify PPM (P3/P6) format header and dimensions |
 | `_validate_elf()` | Validate ELF header, program header table extents, trailing zeros |
-| `_validate_dump()` | Validate PAGEDU64 (Windows kernel dump) or MDMP (minidump) format |
+| `_validate_dump()` | Validate a PAGEDU64 (Windows kernel dump) header of at least 0x2000 bytes |
 | `_validate_evtx()` | Check EVTX magic header (ElfFile\x00) |
-| `artifact_type()` | Classify and validate file format (screenshot/memory/dump/evtx/json) |
+| `artifact_type()` | Classify and validate file format (screenshot/memory/dump/evtx/json/archive) |
 | `sha256_file()` | Compute SHA256 hash of a file |
 | `validate_artifact()` | Validate single artifact file; emit format + hash |
-| `classify()` | Classify file by name (screenshot, memory, evtx, json, log, checksums) |
+| `classify()` | Classify file by name (screenshot, memory, dump, evtx, json, log, checksums, archive) |
 | `write_summary()` | Load/validate manifest, scan artifacts, check required types, emit evidence-summary.json |
 | `map_disk()` | Map libvirt disk target to VMI PVC by parsing domain XML + VMI spec |
 
@@ -674,9 +678,12 @@ guest-agent.py <cmd>
 
 | Mode | Required artifact types |
 |------|------------------------|
-| `natural-rhov` | screenshot, memory, evtx, log, json, checksums |
+| `natural-rhov` | screenshot, memory, log, json, archive |
 | `intentional-rhov` | screenshot, memory, log, json |
-| `rhov-snapshot-recovery` | memory, evtx, log, json, checksums |
+| `rhov-snapshot-recovery` | memory, json |
+
+None of these modes requires a loose EVTX file, a checksum manifest or a stage result. Apart from these and the
+separate `fixture` mode (screenshot, memory, evtx, log), a mode fails the summary as unknown.
 
 #### Commands
 
