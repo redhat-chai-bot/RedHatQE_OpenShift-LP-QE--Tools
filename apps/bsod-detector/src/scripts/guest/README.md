@@ -7,9 +7,10 @@ PowerShell scripts that run **inside the Windows guest**. Paths are relative to 
 | `configure--OS.ps1`           | Prepare the golden image: crash-dump registry values, page file and, optionally, the VirtIO storage drivers and the QEMU Guest Agent. Safe to run again.  | By hand in an elevated PowerShell session inside the guest. No script in this repository calls it.                                    |
 | `validate-crash-settings.ps1` | Read-only check that the live crash-dump settings match `src/data/crash-control.json`; changes nothing.                                                   | `src/scripts/host/preflight-rhov.sh` through `bridge--host-guest.py psfile` (see [Guest-agent communication](#guest-agent-communication)). |
 
-`configure--OS.ps1` replaces the earlier separate pre-reboot and post-reboot golden-image scripts, which are no longer
-in this directory. Unlike those scripts, it does not install pvpanic, change the Windows recovery settings, set
-`MinidumpDir` or restart Windows.
+`configure--OS.ps1` is the single golden-image configuration entry point. When a run reports `needReboot: true`,
+restart Windows yourself and run the same script again, without `-task`, to verify the settings (see
+[Restart and re-run behavior](#restart-and-re-run-behavior)). It does not install pvpanic, change the Windows recovery
+settings, set `MinidumpDir` or restart Windows, and its prerequisites (below) stay manual.
 
 ---
 
