@@ -21,6 +21,18 @@ the fixture is set up or torn down; the runner starts only when the test calls `
 
 ## Sequence
 
+This is the canonical sequence of a watch run started by `fxtBSODdet`; the other READMEs link here.
+
+| Participant | File |
+|---|---|
+| Opt-in test, `fxtBSODdet` | a consuming pytest test and [`libs/bsoddet.py`](libs/bsoddet.py) |
+| `bsod-runner.sh` | [`../../src/scripts/bsod-pipeline/bsod-runner.sh`](../../src/scripts/bsod-pipeline/bsod-runner.sh) |
+| `preflight-rhov.sh` | [`../../src/scripts/host/preflight-rhov.sh`](../../src/scripts/host/preflight-rhov.sh) |
+| `bridge--host-guest.py` | [`../../src/scripts/host/bridge--host-guest.py`](../../src/scripts/host/bridge--host-guest.py) |
+| Guest validator | [`../../src/scripts/guest/validate-crash-settings.ps1`](../../src/scripts/guest/validate-crash-settings.ps1) with [`../../src/data/crash-control.json`](../../src/data/crash-control.json); see the [guest README](../../src/scripts/guest/README.md#guest-agent-communication) |
+| `bsod-watcher.sh` | [`../../src/scripts/host/bsod-watcher.sh`](../../src/scripts/host/bsod-watcher.sh) |
+| `extract--guest-os--crash-info.sh` | [`../../src/scripts/host/extract--guest-os--crash-info.sh`](../../src/scripts/host/extract--guest-os--crash-info.sh) |
+
 ```mermaid
 sequenceDiagram
     autonumber
@@ -28,32 +40,49 @@ sequenceDiagram
     participant F as fxtBSODdet
     participant R as bsod-runner.sh
     participant P as preflight-rhov.sh
-    participant W as bsod-watcher.sh
     participant B as bridge--host-guest.py
+    participant G as Guest validator
+    participant W as bsod-watcher.sh
     participant X as extract--guest-os--crash-info.sh
     T->>F: set up (configuration only, nothing starts)
     T->>F: bsodDet.Watch()
-    F->>F: check opt-in, target and settings (reads only)
+    F->>F: check that BSOD_DET__FXT__WATCH_TARGET names exactly ns/vm, then the target and settings
     alt any check fails
         F-->>T: WatchRefused, nothing started
     else all checks pass
         F->>R: bsod-runner.sh --mode watch, fixed environment
         R->>R: validate settings, create the run directory
         R->>P: preflight
-        P->>B: fixed read-only guest checks
-        Note over P,B: agent ping, read-only validator (uploaded to C:\Windows\Temp),<br/>path and dump-inventory checks
-        P-->>R: recovery-metadata.json
-        R->>W: start the watcher, wait for watcher-ready
-        loop until a crash happens on its own, or the armed deadline
-            W->>B: agent ping (read-only)
-        end
-        alt a natural crash is detected
-            W->>W: capture evidence, stop the VM (existing recovery)
-            W->>X: offline extraction of guest files
-            W-->>R: evidence-summary.json and exit status
-            R->>R: check this run's summary and that the VM is Stopped
-        else no crash before the deadline
-            W-->>R: exit 1, the VM is not stopped
+        P->>B: agent ping
+        P->>B: psfile validate-crash-settings.ps1 with crash-control.json
+        B->>G: upload both to C:\Windows\Temp, run the validator
+        G->>G: compare the live crash settings and page file with crash-control.json (read-only)
+        G-->>B: one JSON validation result
+        B-->>P: validation result
+        P->>B: read-only path and dump-inventory checks
+        alt a preflight check fails, for example settings that do not match crash-control.json
+            P-->>R: non-zero exit, the guest's settings unchanged
+            R->>R: report that preflight failed and exit non-zero, the watcher is never started
+        else preflight succeeds
+            P-->>R: recovery-metadata.json
+            R->>W: start the watcher
+            W->>B: agent ping
+            W-->>R: watcher-ready with this run's ID
+            R->>R: report the watcher armed
+            loop until a crash happens on its own, or the armed deadline
+                W->>B: agent ping (read-only)
+            end
+            alt a natural crash is detected
+                W->>W: capture evidence, stop the VM (existing recovery)
+                W->>X: offline extraction of guest files
+                W->>W: write evidence-summary.json
+                W-->>R: exit status
+                R->>R: check this run's summary and that the VM is Stopped
+                Note over R,W: VM left Stopped, evidence retained,<br/>VM and disks neither deleted nor restarted
+            else the armed deadline expires without a crash
+                W->>W: record a detection stage error, write evidence-summary.json (not ok)
+                W-->>R: exit 1, the VM is not stopped
+            end
         end
         alt the runner ends within timeoutSec
             R-->>F: exit status
@@ -61,14 +90,16 @@ sequenceDiagram
             F->>R: TERM (the runner stops preflight or the watcher), KILL after the grace period
             R-->>F: exit status
         end
-        F->>F: find this run's directory, read evidence-summary.json
-        F-->>T: WatchResultBSODdet
+        F->>F: find this run's directory, read its evidence-summary.json when present
+        F-->>T: WatchResultBSODdet with the exit status, run directory, summary and isPassed
     end
 ```
 
-The diagram shows the passive path only; preflight's and the runner's other effects (PVCs, a probe Pod, a best-effort
-domain patch and pre-crash copies) are listed under the runner README's
-[Effects](../../src/scripts/bsod-pipeline/README.md#effects).
+The diagram shows the passive path only. If detection is ambiguous or a capture step fails, the watcher exits without
+stopping the VM. When preflight fails, the run directory exists but holds no evidence summary, so `summary` is `None`.
+Preflight's and the runner's other effects (PVCs, a probe Pod, a best-effort domain patch and pre-crash copies) are
+listed under the runner README's [Effects](../../src/scripts/bsod-pipeline/README.md#effects); the host README's
+[Execution Flow](../../src/scripts/host/README.md#execution-flow-passive-watch) lists each helper's steps.
 
 ## Prerequisites
 
