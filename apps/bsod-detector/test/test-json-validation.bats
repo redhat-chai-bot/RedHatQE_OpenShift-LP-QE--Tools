@@ -24,6 +24,18 @@ load test-helper
   [ "$status" -eq 0 ]
 }
 
+@test "crash-control keeps the keys validate-crash-settings.ps1 reads" {
+  run jq -e '(.registryPath | type == "string" and length > 0) and
+    (.crashDumpTypes[.recommended.crashDumpType].CrashDumpEnabled == .recommended.values.CrashDumpEnabled) and
+    (.recommended.values.AutoReboot == 0) and
+    all(.recommended.values[]; type == "string" or type == "number") and
+    (.recommended.values | has("DedicatedDumpFile") | not) and
+    (.recommended.absentValues | index("DedicatedDumpFile") != null) and
+    (.pageFile.path | type == "string" and length > 0) and (.pageFile.value == "PagingFiles")' \
+    "$DATA_DIR/crash-control.json"
+  [ "$status" -eq 0 ]
+}
+
 @test "host-signals includes kernel patterns and named enlightenments" {
   run jq -e '(.kernelLogSignals | length > 0) and
     all(.kernelLogSignals[]; (.id | length > 0) and (.pattern | length > 0)) and

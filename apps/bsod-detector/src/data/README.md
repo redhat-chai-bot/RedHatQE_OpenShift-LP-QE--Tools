@@ -48,14 +48,13 @@ Read-only validation flow, proposed in separate pull requests:
   file (`-dataFile`, or the repository copy when it runs from the repository layout), checks each desired value
   under `registryPath` for presence, registry type and value, checks the required absences and the page file as
   described above, and reports the result in one JSON object (`mismatches`, `matchesRecommended`,
-  `pageFile.adequate`). It never applies or repairs settings, never writes the registry, CIM or page file, and never
-  reboots. Only with `-stageNotMyFault` does it download, signature-check and stage NotMyFault (without running it).
+  `pageFile.adequate`). It never applies or repairs settings, never writes the registry, CIM or page file, never
+  reboots, and never downloads, stages or runs any program.
 - **Preflight (pull request #39):** `src/scripts/host/preflight-rhov.sh` transfers this file to the guest
   (`BSOD_DET__CRASH_CONTROL__FILE` overrides the host path) and runs the validator with `-dataFile`. It accepts only
   exactly one successful validator JSON result (`script` is `validate-crash-settings.ps1`, `action` is `validated`,
   `ok` is true) with no mismatches, `AutoReboot` = 0 and an adequate page file, and stops the run otherwise; this
-  preflight never changes crash settings. With `--require-trigger` it adds `-stageNotMyFault` and also requires a
-  staged NotMyFault record, for explicit trigger readiness.
+  preflight never changes crash settings.
 - **Status on this branch:** the validator and that preflight integration are in separate open pull requests (#8 and
   #39) and are not in this branch's base yet; this branch's `preflight-rhov.sh` does not run the validator.
 
