@@ -374,11 +374,6 @@ AssertNoSideEffects() {
   [ "$status" -eq 1 ]; [[ "$output" == *'must be positive integers'* ]]
   AssertNoSideEffects
 
-  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__RECOVERY__RESOLVE_TIMEOUT=0)
-  RunRunner "$stubRunner" --mode watch
-  [ "$status" -eq 1 ]; [[ "$output" == *'BSOD_DET__RECOVERY__RESOLVE_TIMEOUT must be positive integers'* ]]
-  AssertNoSideEffects
-
   runEnvArr=()
   RunRunner "$stubRunner" --mode watch
   [ "$status" -eq 1 ]; [[ "$output" == *'watch mode without a terminal requires BSOD_DET__ARMED__TIMEOUT'* ]]
@@ -401,17 +396,13 @@ AssertNoSideEffects() {
   AssertNoSideEffects
 }
 
-@test 'names, recovery image digest and evidence settings are validated before the run directory or any call' {
+@test 'names and evidence settings are validated before the run directory or any call' {
   MakeStubTree
   ln -s "$evidenceRoot" "$BATS_TMPDIR/evidence-link"
-  typeset digest=''; digest="$(printf 'e%.0s' {1..64})"
   typeset item='' message='' mode=''
   typeset -a caseArr=(
     "intentional|BSOD_DET__VM__NAME=Fixture_VM|must identify the disposable RHOV test VM as Kubernetes DNS labels (got: 'fixture-ns/Fixture_VM')"
     'watch|BSOD_DET__NAMESPACE=../fixture-ns|must identify the disposable RHOV test VM as Kubernetes DNS labels'
-    "intentional|BSOD_DET__RECOVERY__IMAGE=${recoveryRef}|must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>) or unset (got: '${recoveryRef}')"
-    'watch|BSOD_DET__RECOVERY__IMAGE=registry.test/recovery@sha256:abc|BSOD_DET__RECOVERY__IMAGE must be digest-pinned'
-    "watch|BSOD_DET__RECOVERY__IMAGE=registry.test/recovery@sha256:${digest}-extra|BSOD_DET__RECOVERY__IMAGE must be digest-pinned"
     "watch|BSOD_DET__SNAPSHOT__CLASS=Fixture_Class|must be Kubernetes DNS labels (got: 'Fixture_Class', 'fixture-vm-memdump')"
     'intentional|BSOD_DET__MEMORY__DUMP_PVC=memdump/../x|BSOD_DET__SNAPSHOT__CLASS and BSOD_DET__MEMORY__DUMP_PVC must be'
     "watch|BSOD_EVIDENCE_VOLUME_KIND=bogus|BSOD_EVIDENCE_VOLUME_KIND must be pvc, network or csi"
@@ -519,14 +510,36 @@ AssertNoSideEffects() {
     [ "$(wc -l < "$callLog")" -eq 1 ]; grep -qxF "$resolveCall" "$callLog"
     [ -z "$(find "$evidenceRoot" -mindepth 1 -print -quit)" ]
   done
+}
 
-  # Intentional mode stops at the same point, before any guest command.
-  ResetRun
+@test 'intentional mode also stops at a failed recovery image lookup, before any guest command' {
+  MakeStubTree
   runEnvArr=(BSOD_DET__CONFIRM_TARGET=fixture-vm SKOPEO_STATUS=1)
   RunRunner "$stubRunner" --mode intentional 0x01
   [ "$status" -eq 1 ]; [[ "$output" == *"cannot resolve ${recoveryRef} to a digest"* ]]
   [ "$(wc -l < "$callLog")" -eq 1 ]; grep -qxF "$resolveCall" "$callLog"
   [ -z "$(find "$evidenceRoot" -mindepth 1 -print -quit)" ]
+}
+
+@test 'an unpinned or malformed explicit recovery image, or an invalid lookup bound, is refused without a lookup' {
+  MakeStubTree
+  typeset digest='' item=''
+  digest="$(printf 'e%.0s' {1..64})"
+  typeset -a caseArr=(
+    "BSOD_DET__RECOVERY__IMAGE=${recoveryRef}|must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>) or unset (got: '${recoveryRef}')"
+    'BSOD_DET__RECOVERY__IMAGE=registry.test/recovery@sha256:abc|BSOD_DET__RECOVERY__IMAGE must be digest-pinned'
+    "BSOD_DET__RECOVERY__IMAGE=registry.test/recovery@sha256:${digest}-extra|BSOD_DET__RECOVERY__IMAGE must be digest-pinned"
+    'BSOD_DET__RECOVERY__RESOLVE_TIMEOUT=0|BSOD_DET__RECOVERY__RESOLVE_TIMEOUT must be positive integers'
+    'BSOD_DET__RECOVERY__RESOLVE_TIMEOUT=abc|BSOD_DET__RECOVERY__RESOLVE_TIMEOUT must be positive integers'
+  )
+  for item in "${caseArr[@]}"; do
+    runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 "${item%%|*}")
+    RunRunner "$stubRunner" --mode watch
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"${item#*|}"* ]]
+    # Refused before the lookup: no skopeo, helper, cluster or guest call and nothing under the evidence root.
+    AssertNoSideEffects
+  done
 }
 
 @test 'an empty BSOD_DET__RECOVERY__IMAGE resolves the default once; a pinned override with a tag is used as given' {
