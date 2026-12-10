@@ -285,6 +285,178 @@ WriteElfMemoryFixture() {
   [ ! -e "$EVIDENCE_ROOT/fixture-recovery-001/stage-errors.jsonl" ]
 }
 
+# bridge--host-guest.py (guest-agent.py is removed; its callers still name it). Reachable: only an inert, logging `oc`
+#   stand-in that answers agent commands with the inline replies below (and, if ALLOW_EVENT_WATCH=1, an empty Panicked
+#   event watch), and virsh/virtctl/kubectl/curl stubs that exit 97. Anything else is recorded and refused.
+MakeBridgeMocks() {
+  typeset -g bridgeLog="${BATS_TMPDIR}/bridge-oc.log" blockedLog="${BATS_TMPDIR}/blocked.log"
+  cat > "${BATS_TMPDIR}/mockbin/oc" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${BRIDGE_OC_LOG:?}"
+if [[ "${ALLOW_EVENT_WATCH:-0}" == 1 && "${1:-}" == --request-timeout=* &&
+      "${*:2}" == 'get events -n fixture-ns --watch-only --field-selector reason=Panicked,involvedObject.name=fixture-vm -o name' ]]; then
+  exit 0
+fi
+# Agent command: -n NS exec POD -c compute -- virsh qemu-agent-command --timeout S DOMAIN QMP.
+if [[ "$#" -ne 13 || "$1 $3 $5 $6 $7 $8 $9 ${10}" != '-n exec -c compute -- virsh qemu-agent-command --timeout' ]]; then
+  printf 'oc %s\n' "$*" >> "${BLOCKED_LOG:?}"; echo "unexpected oc: $*" >&2; exit 92
+fi
+[[ "${BRIDGE_REPLY:-}" != fail ]] || { echo 'error: fixture transport refused' >&2; exit 1; }
+case "$(jq -r .execute <<<"${13}")" in
+  (guest-ping) echo '{"return":{}}';;
+  (guest-exec) echo '{"return":{"pid":4242}}';;
+  (guest-exec-status) echo '{"return":{"exited":true,"exitcode":3,"out-data":"Zml4dHVyZSBzdGRvdXQK","err-data":"Zml4dHVyZSBzdGRlcnIK"}}';;
+  (*) printf 'agent %s\n' "${13}" >> "${BLOCKED_LOG:?}"; echo "unexpected agent command: ${13}" >&2; exit 93;;
+esac
+EOF
+  typeset tool=''
+  for tool in virsh virtctl kubectl curl; do
+    printf '#!/usr/bin/env bash\nprintf "%%s %%s\\n" %s "$*" >> "${BLOCKED_LOG:?}"\nexit 97\n' "${tool}" > "${BATS_TMPDIR}/mockbin/${tool}"
+  done
+  chmod +x "${BATS_TMPDIR}/mockbin/"{oc,virsh,virtctl,kubectl,curl}
+}
+
+RunBridgeEnv() {
+  # Never fall through to a real `oc`; `env -i` passes only these variables and the leading NAME=VALUE arguments.
+  [[ -x "${BATS_TMPDIR}/mockbin/oc" ]] || { echo 'bridge oc stand-in missing; refusing to run' >&2; return 1; }
+  run env -i PATH="${BATS_TMPDIR}/mockbin:${PATH}" HOME="${BATS_TMPDIR}" TMPDIR="${BATS_TMPDIR}" KUBECONFIG=/dev/null \
+    BRIDGE_OC_LOG="${bridgeLog}" BLOCKED_LOG="${blockedLog}" BRIDGE_REPLY="${BRIDGE_REPLY:-}" "$@"
+}
+
+RunBridge() { RunBridgeEnv "${bridgeEnvArr[@]}" "${hostDir}/bridge--host-guest.py" "$@"; }
+
+@test 'bridge--host-guest help, usage errors and unknown or unsupported commands exit before reading a target or calling oc' {
+  MakeBridgeMocks; bridgeEnvArr=()
+  RunBridge
+  [ "${status}" -eq 2 ]; [[ "${output}" == *'bridge--host-guest.py psfile <local.ps1>'* ]]
+  RunBridge --help
+  [ "${status}" -eq 0 ]; [[ "${output}" == *'BSOD_DET__NAMESPACE'* && "${output}" != *exec-crash* ]]
+  typeset subCmd=''
+  for subCmd in exec-crash get exec-nowait bogus; do
+    RunBridge "${subCmd}" fixture-a fixture-b
+    [ "${status}" -eq 2 ]; [ "${output}" = "Unknown cmd: ${subCmd}" ]
+  done
+  RunBridge put local-only
+  [ "${status}" -eq 2 ]; [ "${output}" = 'The `put` requires a local path and a guest path.' ]
+  [ ! -e "${bridgeLog}" ]; [ ! -e "${blockedLog}" ]
+}
+
+@test 'bridge--host-guest refuses a missing, malformed or inconsistent target with one line before any oc call' {
+  MakeBridgeMocks
+  typeset -a targetArr=(BSOD_DET__NS=fixture-ns BSOD_DET__VM__NAME=fixture-vm BSOD_DET__POD__NAME=virt-launcher-fixture-vm-abcde)
+  typeset overlay=''
+  for overlay in BSOD_DET__POD__NAME= BSOD_DET__POD__NAME=--kubeconfig=fixture BSOD_DET__NAMESPACE=other-ns \
+      BSOD_DET__DOMAIN__NAME=other-ns_fixture-vm; do
+    bridgeEnvArr=("${targetArr[@]}" "${overlay}")
+    RunBridge ping
+    [ "${status}" -eq 1 ]; [ "${#lines[@]}" -eq 1 ]; [[ "${output}" == 'bridge--host-guest: '* && "${output}" != *Traceback* ]]
+  done
+  bridgeEnvArr=(BSOD_DET__NS=fixture-ns BSOD_DET__VM__NAME=fixture-vm)
+  RunBridge exec fixture.exe
+  [ "${status}" -eq 1 ]; [ "${output}" = 'bridge--host-guest: BSOD_DET__POD__NAME is not set.' ]
+  [ ! -e "${bridgeLog}" ]; [ ! -e "${blockedLog}" ]
+}
+
+@test 'bridge--host-guest ping, exec and a transport failure reach only the oc stand-in for the compute container of <ns>_<vm>' {
+  MakeBridgeMocks
+  bridgeEnvArr=(BSOD_DET__NS=fixture-ns BSOD_DET__VM__NAME=fixture-vm BSOD_DET__POD__NAME=virt-launcher-fixture-vm-abcde)
+  typeset agentCall='-n fixture-ns exec virt-launcher-fixture-vm-abcde -c compute -- virsh qemu-agent-command --timeout'
+  RunBridge ping
+  [ "${status}" -eq 0 ]; [ "${output}" = '{}' ]
+  [ "$(<"${bridgeLog}")" = "${agentCall} 10 fixture-ns_fixture-vm {\"execute\": \"guest-ping\"}" ]
+  rm -f "${bridgeLog}"
+  RunBridge exec fixture.exe /fixture-arg
+  [ "${status}" -eq 3 ]; [[ "${output}" == *'fixture stdout'* && "${output}" == *'fixture stderr'* ]]
+  [ "$(grep -c -F -- "${agentCall} 300 fixture-ns_fixture-vm " "${bridgeLog}")" -eq 2 ]; [ "$(wc -l < "${bridgeLog}")" -eq 2 ]
+  BRIDGE_REPLY=fail RunBridge ping
+  [ "${status}" -eq 1 ]; [ "${output}" = 'bridge--host-guest: The `virsh` failed (timeout=10): error: fixture transport refused' ]
+  [ ! -e "${blockedLog}" ]
+}
+
+@test 'preflight-rhov.sh as shipped runs bridge--host-guest through BSOD_DET__GUEST_AGENT__BIN for ping, psfile and exec' {
+  export EVIDENCE_ROOT="${BATS_TMPDIR}/evidence" OC_LOG="${BATS_TMPDIR}/oc.log" AGENT_LOG="${BATS_TMPDIR}/agent.log"
+  mkdir -p "${EVIDENCE_ROOT}/fixture-run-001"; echo fixture-evidence-pvc > "${EVIDENCE_ROOT}/.bsod-storage-identity"
+  MakePreflightMocks
+  # Preflight's import checks are stubbed; every other python3 call (including the bridge) runs for real.
+  cat > "${BATS_TMPDIR}/mockbin/python3" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == -c && ( "${2:-}" == 'import Evtx.Evtx' || "${2:-}" == 'import volatility3' ) ]]; then exit 0; fi
+exec "$REAL_PYTHON" "$@"
+EOF
+  # The cluster mock keeps answering preflight's own oc calls (exit 92 when unknown); only bridge agent commands
+  #   (-n NS exec POD -c compute -- virsh qemu-agent-command ...) get inert replies here.
+  mv "${BATS_TMPDIR}/mockbin/oc" "${BATS_TMPDIR}/mockbin/oc-cluster"
+  cat > "${BATS_TMPDIR}/mockbin/oc" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1 $3 $5 $6 $7 $8 $9" != '-n exec -c compute -- virsh qemu-agent-command' ]]; then exec "${0%/*}/oc-cluster" "$@"; fi
+printf '%s\n' "$*" >> "${AGENT_LOG}"
+typeset qmp="${!#}"
+case "$(jq -r .execute <<<"${qmp}")" in
+  (guest-ping) echo '{"return":{}}';;
+  (guest-file-open) echo '{"return":1000}';;
+  (guest-file-write) echo '{"return":{"count":1,"eof":false}}';;
+  (guest-file-close) echo '{"return":{}}';;
+  (guest-exec) jq -c .arguments <<<"${qmp}" > "${AGENT_LOG}.last"; echo '{"return":{"pid":4242}}';;
+  (guest-exec-status)
+    typeset out='{"windows":true,"dumpParent":true,"minidumpParent":true}'
+    if grep -q -- '"-File"' "${AGENT_LOG}.last"; then
+      out='{"ok":true,"matchesRecommended":true,"current":{"AutoReboot":0},"pageFile":{"adequate":true},"rebootRequired":false}'
+    elif grep -q 'Get-ChildItem' "${AGENT_LOG}.last"; then out='[]'
+    fi
+    jq -cn --arg out "$(printf '%s' "${out}" | base64 -w0)" '{return:{exited:true,exitcode:0,"out-data":$out}}';;
+  (*) echo "unexpected agent command: ${qmp}" >&2; exit 93;;
+esac
+EOF
+  typeset tool=''
+  for tool in curl virsh kubectl; do
+    printf '#!/usr/bin/env bash\necho "blocked: %s $*" >> "${OC_LOG}.blocked"\nexit 97\n' "${tool}" > "${BATS_TMPDIR}/mockbin/${tool}"
+  done
+  chmod +x "${BATS_TMPDIR}/mockbin/"{python3,oc,curl,virsh,kubectl}
+  run env -i PATH="${BATS_TMPDIR}/mockbin:${PATH}" HOME="${BATS_TMPDIR}" TMPDIR="${BATS_TMPDIR}" KUBECONFIG=/dev/null \
+    REAL_PYTHON="${REAL_PYTHON}" EVIDENCE_ROOT="${EVIDENCE_ROOT}" FIXTURE_DIR="${fixtures}" OC_LOG="${OC_LOG}" AGENT_LOG="${AGENT_LOG}" \
+    BSOD_DET__GUEST_AGENT__BIN="${hostDir}/bridge--host-guest.py" \
+    bash "${hostDir}/preflight-rhov.sh" --ns fixture-ns --vm fixture-vm --out "${EVIDENCE_ROOT}/fixture-run-001" \
+      --metadata "${EVIDENCE_ROOT}/fixture-run-001/recovery-metadata.json" --run-id fixture-run-001 \
+      --evidence-mount "${EVIDENCE_ROOT}" --evidence-volume-kind pvc --evidence-storage-id fixture-evidence-pvc \
+      --snap-class fixture-snapshot-class --recovery-image registry.test/recovery@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+      --memory-dump-pvc fixture-memory
+  [ "${status}" -eq 0 ]
+  [ "$(jq -r .launcherPod "${EVIDENCE_ROOT}/fixture-run-001/recovery-metadata.json")" = virt-launcher-fixture-vm-current ]
+  [ ! -e "${OC_LOG}.blocked" ]
+  # Every agent command targets preflight's exported launcher Pod (compute container) and <ns>_<vm> domain.
+  typeset agentCall='^-n fixture-ns exec virt-launcher-fixture-vm-current -c compute -- '
+  agentCall+='virsh qemu-agent-command --timeout [0-9]+ fixture-ns_fixture-vm \{"execute": "guest-'
+  [ "$(grep -cvE "${agentCall}" "${AGENT_LOG}" || true)" -eq 0 ]
+  grep -qF -- '--timeout 10 fixture-ns_fixture-vm {"execute": "guest-ping"}' "${AGENT_LOG}"
+  grep -qF '"path": "C:\\Windows\\Temp\\configure-dumps.ps1", "mode": "wb"' "${AGENT_LOG}"
+  grep -qF '"path": "C:\\Windows\\Temp\\crash-control.json", "mode": "wb"' "${AGENT_LOG}"
+  # The guest's configured execution policy applies: the bridge adds no -ExecutionPolicy.
+  grep -qF '"arg": ["-NoProfile", "-File", "C:\\Windows\\Temp\\configure-dumps.ps1", "-DataFile", "C:\\Windows\\Temp\\crash-control.json"]' "${AGENT_LOG}"
+  [ "$(grep -ci 'executionpolicy' "${AGENT_LOG}" || true)" -eq 0 ]
+}
+
+@test 'watch-crash.sh as shipped pings through bridge--host-guest via BSOD_DET__GUEST_AGENT__BIN on its exported target before arming' {
+  MakeBridgeMocks; WriteWatcherMetadata
+  typeset outDir="${BATS_TMPDIR}/evidence/fixture-watch-001"
+  typeset ping='-n fixture-ns exec launcher -c compute -- virsh qemu-agent-command --timeout 10 fixture-ns_fixture-vm {"execute": "guest-ping"}'
+  typeset -a watchArr=(env ALLOW_EVENT_WATCH=1 BSOD_DET__GUEST_AGENT__BIN="${hostDir}/bridge--host-guest.py"
+    bash "${hostDir}/watch-crash.sh" --ns fixture-ns --vm fixture-vm --out "${outDir}" --metadata "${BATS_TMPDIR}/metadata.json"
+    --run-id fixture-watch-001 --ready-file "${outDir}/ready" --interval 1 --miss 1)
+  # The empty event watch exits at once, so the watcher stops right after its arming ping.
+  RunBridgeEnv "${watchArr[@]}"
+  [ "${status}" -eq 1 ]
+  [ "$(jq -r .error "${outDir}/stage-errors.jsonl")" = 'event watcher exited before arming' ]
+  typeset eventWatch='--request-timeout=3600s get events -n fixture-ns --watch-only --field-selector reason=Panicked,involvedObject.name=fixture-vm -o name'
+  [ "$(<"${bridgeLog}")" = "${ping}"$'\n'"${eventWatch}" ]
+  # An agent transport failure stops it before the event watch.
+  rm -f "${bridgeLog}"
+  BRIDGE_REPLY=fail RunBridgeEnv "${watchArr[@]}"
+  [ "${status}" -eq 1 ]
+  [ "$(jq -r .error "${outDir}/stage-errors.jsonl")" = 'qemu guest agent became unavailable before arming' ]
+  [ "$(<"${bridgeLog}")" = "${ping}" ]
+  [ ! -e "${outDir}/ready" ]; [ ! -e "${blockedLog}" ]
+}
+
 MakeWatcherMocks() {
   cat > "$BATS_TMPDIR/mockbin/guest-agent" <<'EOF'
 #!/usr/bin/env bash
