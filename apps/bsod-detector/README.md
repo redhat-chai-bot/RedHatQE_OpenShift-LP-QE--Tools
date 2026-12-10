@@ -895,7 +895,7 @@ apps/bsod-detector/
 | `BSOD_DET__VM__NAME` | **Yes** | — | Target VM name — no default |
 | `BSOD_DET__NAMESPACE` | **Yes** | — | Kubernetes namespace — no default |
 | `BSOD_DET__CONFIRM_TARGET` | `intentional` mode | — | Must equal `BSOD_DET__VM__NAME` — authorization guard against wrong-VM crashes |
-| `BSOD_DET__ARMED__TIMEOUT` | Watch mode without a terminal | `3600` | Watcher deadline in seconds; `bsod-runner.sh` passes it to the watcher as `BSOD_DET__TIMEOUT__ARMED` |
+| `BSOD_DET__ARMED__TIMEOUT` | No | `3600` (also when empty; never prompted for) | Watcher deadline in seconds; `bsod-runner.sh` passes it to the watcher as `BSOD_DET__TIMEOUT__ARMED` |
 | `BSOD_DET__EVIDENCE__DIR` | No | `watch`: `${HOME}/bsod-evidence` (created when missing, absolute `HOME` required); `intentional`: `/mnt/persistent-bsod-evidence` | Evidence storage root; an explicit value must already exist |
 | `BSOD_DET__EVIDENCE__MIN_FREE_GIB` | No | `20` | Free space preflight requires on the filesystem that contains the evidence directory (0 disables) |
 | `BSOD_DET__SNAPSHOT__CLASS` | No | — | Storage snapshot class |

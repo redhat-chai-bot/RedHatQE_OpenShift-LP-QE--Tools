@@ -19,8 +19,7 @@ Where:
 Environment:
     BSOD_DET__NAMESPACE, BSOD_DET__VM__NAME  Target VM (required, Kubernetes DNS labels).
     BSOD_DET__CONFIRM_TARGET                 Must equal BSOD_DET__VM__NAME (intentional mode only).
-    BSOD_DET__ARMED__TIMEOUT                 Watcher deadline in seconds. Watch mode: prompted for on a terminal
-                                             (Enter: 3600), required otherwise. Intentional mode: default 3600.
+    BSOD_DET__ARMED__TIMEOUT                 Watcher deadline in seconds (default when unset or empty: 3600).
                                              Passed to the watcher as BSOD_DET__TIMEOUT__ARMED; a different
                                              BSOD_DET__TIMEOUT__ARMED is refused.
     BSOD_DET__EVIDENCE__DIR                  Existing evidence directory, not a symlink. Default: ${HOME}/bsod-evidence in watch
@@ -164,12 +163,9 @@ if ((isIntentional)); then
     # The target location is not authorization: the operator must name the VM again.
     [ "${BSOD_DET__CONFIRM_TARGET:-}" = "${vm}" ] ||
         Die "BSOD_DET__CONFIRM_TARGET must be set to '${vm}' to authorize crashing this VM (got: '${BSOD_DET__CONFIRM_TARGET:-<unset>}')"
-elif [ -z "${armedTimeout}" ]; then
-    # A natural crash may never happen, so an unattended watch never waits for an implied period.
-    [ -t 0 ] || Die 'watch mode without a terminal requires BSOD_DET__ARMED__TIMEOUT to be set explicitly'
-    read -rp 'Watch timeout in seconds (press Enter for default 3600s = 1 hour): ' armedTimeout ||
-        Die 'no watch timeout was entered (input ended)'
 fi
+# Without BSOD_DET__ARMED__TIMEOUT (unset or empty) both modes use 3600 seconds, on a terminal or not; nothing is
+# prompted.
 # Validated here because the watcher rejects a bad deadline only after preflight, the domain patch and the dump cleanup.
 armedTimeout="${armedTimeout:-3600}"
 [[ "${armedTimeout}" =~ ${posIntRe} ]] || Die 'BSOD_DET__ARMED__TIMEOUT must be a positive integer'

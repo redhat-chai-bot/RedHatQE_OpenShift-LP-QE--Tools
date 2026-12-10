@@ -13,7 +13,7 @@ Run `bsod-runner.sh --help` for the exact options and environment variables.
 
 | Mode | What the runner adds on the guest | Gates |
 |---|---|---|
-| `watch` | Nothing: it injects nothing, deletes no dumps and waits passively for a crash that happens on its own. Preflight's guest configuration and the domain patch still apply (see [Effects](#effects)). | `BSOD_DET__ARMED__TIMEOUT` is required without a terminal; on a terminal it is prompted for (Enter: 3600). |
+| `watch` | Nothing: it injects nothing, deletes no dumps and waits passively for a crash that happens on its own. Preflight's guest configuration and the domain patch still apply (see [Effects](#effects)). | `BSOD_DET__ARMED__TIMEOUT` (unset or empty: 3600 seconds, not prompted for). |
 | `intentional` | Clears old guest dumps, then starts the pre-provisioned NotMyFault binary once the watcher is armed. | A crash type with no default, `BSOD_DET__CONFIRM_TARGET` equal to `BSOD_DET__VM__NAME`, and NotMyFault already present on the guest (preflight checks it; the runner never stages it). |
 
 The mode is never implied: without a terminal, `--mode` must be given, and piped input is never read as an answer.
@@ -69,7 +69,7 @@ default recovery image when no explicit one is set, and only after that creates 
 
 ```bash
 export BSOD_DET__NAMESPACE=<namespace> BSOD_DET__VM__NAME=<disposable-test-vm>
-export BSOD_DET__ARMED__TIMEOUT=7200   # seconds to stay armed; required when stdin is not a terminal
+export BSOD_DET__ARMED__TIMEOUT=7200   # optional: seconds to stay armed (unset or empty: 3600)
 bash src/scripts/bsod-pipeline/bsod-runner.sh --mode watch
 ```
 
@@ -127,7 +127,6 @@ The helpers write `recovery-metadata.json` (preflight), `watcher-ready`, `watche
 | 2 with the usage text | Missing or invalid `--mode`, crash type or argument. |
 | `must identify the disposable RHOV test VM` | `BSOD_DET__NAMESPACE` or `BSOD_DET__VM__NAME` is unset or not a DNS label. |
 | `BSOD_DET__CONFIRM_TARGET must be set to '<vm>'` | `intentional` mode needs the VM name repeated as confirmation. |
-| `watch mode without a terminal requires BSOD_DET__ARMED__TIMEOUT` or `no watch timeout was entered` | Set an explicit deadline for unattended runs, or answer the prompt. |
 | `must be positive integers` or `must be a positive integer` | Timeouts are whole seconds greater than zero. |
 | `BSOD_DET__TIMEOUT__ARMED (...) differs from the watcher deadline` | Unset `BSOD_DET__TIMEOUT__ARMED`, or give it the same value; the runner's deadline is `BSOD_DET__ARMED__TIMEOUT`. |
 | `must be digest-pinned` | Use `IMAGE[:TAG]@sha256:<64 hex digits>` in `BSOD_DET__RECOVERY__IMAGE`, or unset it to use the current digest of `quay.io/konveyor/oadp-vmfr-access:latest`. |

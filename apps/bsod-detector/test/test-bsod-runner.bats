@@ -322,7 +322,7 @@ AssertNoSideEffects() {
   AssertNoSideEffects
 }
 
-@test 'piped input is never read as prompt answers: mode, crash type and watch deadline must be explicit' {
+@test 'piped input is never read as prompt answers: mode and crash type must be explicit' {
   MakeStubTree
   runStdin="$BATS_TMPDIR/answers"
   printf 'intentional\n0x01\n60\n' > "$runStdin"
@@ -333,10 +333,6 @@ AssertNoSideEffects() {
 
   RunRunner "$stubRunner" --mode intentional
   [ "$status" -eq 2 ]; [[ "$output" == *'a crash type is required with --mode intentional'* ]]
-  AssertNoSideEffects
-
-  RunRunner "$stubRunner" --mode watch
-  [ "$status" -eq 1 ]; [[ "$output" == *'watch mode without a terminal requires BSOD_DET__ARMED__TIMEOUT'* ]]
   AssertNoSideEffects
 }
 
@@ -362,7 +358,7 @@ AssertNoSideEffects() {
   AssertNoSideEffects
 }
 
-@test 'timeouts are validated before any cluster call and unattended watch needs an explicit deadline' {
+@test 'timeouts are validated before any cluster call' {
   MakeStubTree
   runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__READY__TIMEOUT=0)
   RunRunner "$stubRunner" --mode watch
@@ -372,11 +368,6 @@ AssertNoSideEffects() {
   runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__PREFLIGHT__TIMEOUT=abc)
   RunRunner "$stubRunner" --mode watch
   [ "$status" -eq 1 ]; [[ "$output" == *'must be positive integers'* ]]
-  AssertNoSideEffects
-
-  runEnvArr=()
-  RunRunner "$stubRunner" --mode watch
-  [ "$status" -eq 1 ]; [[ "$output" == *'watch mode without a terminal requires BSOD_DET__ARMED__TIMEOUT'* ]]
   AssertNoSideEffects
 
   runEnvArr=(BSOD_DET__ARMED__TIMEOUT=1h)
@@ -567,6 +558,47 @@ AssertNoSideEffects() {
   RefuteCall '^skopeo '
   [[ "$output" != *"${image#*@sha256:}"* ]]
   [ "$(grep -cF 'registry.test/recovery:v1@sha256:<not traced>' <<< "$output")" -ge 3 ]
+}
+
+@test 'a piped watch run without BSOD_DET__ARMED__TIMEOUT uses 3600 seconds; overrides and errors are unchanged' {
+  MakeStubTree
+  typeset item=''
+  # Unset, empty, or unset with piped input that must not be read as an answer: 3600 seconds, nothing prompted.
+  printf '60\n' > "$BATS_TMPDIR/answers"
+  for item in unset empty piped; do
+    ResetRun
+    runStdin=/dev/null; runEnvArr=()
+    [ "$item" != empty ] || runEnvArr=(BSOD_DET__ARMED__TIMEOUT=)
+    [ "$item" != piped ] || runStdin="$BATS_TMPDIR/answers"
+    RunRunner "$stubRunner" --mode watch
+    [ "$status" -eq 0 ]
+    [[ "$output" != *'Watch timeout in seconds'* ]]
+    [[ "$output" == *'within 3600s (BSOD_DET__ARMED__TIMEOUT).'* ]]
+    grep -qxF 'watcher-env armedTimeout=3600' "$callLog"
+  done
+  runStdin=/dev/null
+
+  # An explicit valid value is used as given.
+  ResetRun
+  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=120)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 0 ]; grep -qxF 'watcher-env armedTimeout=120' "$callLog"
+
+  # Invalid values are refused as before, before any helper or cluster call.
+  for item in 1h 0 -5; do
+    ResetRun
+    runEnvArr=(BSOD_DET__ARMED__TIMEOUT="$item")
+    RunRunner "$stubRunner" --mode watch
+    [ "$status" -eq 1 ]; [[ "$output" == *'BSOD_DET__ARMED__TIMEOUT must be a positive integer'* ]]
+    AssertNoSideEffects
+  done
+
+  # A caller's BSOD_DET__TIMEOUT__ARMED must still match the deadline, here the 3600-second default.
+  ResetRun
+  runEnvArr=(BSOD_DET__TIMEOUT__ARMED=7200)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 1 ]; [[ "$output" == *"BSOD_DET__TIMEOUT__ARMED ('7200') differs from the watcher deadline 3600s"* ]]
+  AssertNoSideEffects
 }
 
 @test 'a watch run without BSOD_DET__EVIDENCE__DIR uses ~/bsod-evidence, created only after every check' {
@@ -774,29 +806,24 @@ AssertNoSideEffects() {
   grep -q '^watcher ready$' "$callLog"
 }
 
-@test 'on a terminal the mode and watch deadline are prompted for, with Enter selecting 3600 seconds' {
+@test 'on a terminal only the mode is prompted for; a watch run without BSOD_DET__ARMED__TIMEOUT uses 3600 seconds' {
   MakeStubTree
-  RunOnTerminal $'watch\n\n' "$stubRunner"
+  RunOnTerminal $'watch\n' "$stubRunner"
   [ "$status" -eq 0 ]
   [[ "$output" == *'Mode (intentional|watch): '* ]]
-  [[ "$output" == *'Watch timeout in seconds'* ]]
+  [[ "$output" != *'Watch timeout in seconds'* ]]
   grep -qxF 'watcher-env armedTimeout=3600' "$callLog"
   [[ "$(RunId)" == *-watch-* ]]
   RefuteCall 'Remove-Item|exec-crash'
 }
 
-@test 'on a terminal an empty crash type or an ended watch-deadline prompt stops the run' {
+@test 'on a terminal an empty crash type stops the run' {
   MakeStubTree
   runEnvArr=(BSOD_DET__CONFIRM_TARGET=fixture-vm)
   RunOnTerminal $'\n' "$stubRunner" --mode intentional
   [ "$status" -eq 2 ]
   [[ "$output" == *'NotMyFault crash type (0x01 - 0x09): '* ]]
   [[ "$output" == *'a crash type is required with --mode intentional'* ]]
-  AssertNoSideEffects
-
-  runEnvArr=()
-  RunOnTerminal $'watch\n\x04' "$stubRunner"
-  [ "$status" -eq 1 ]; [[ "$output" == *'no watch timeout was entered (input ended)'* ]]
   AssertNoSideEffects
 }
 
