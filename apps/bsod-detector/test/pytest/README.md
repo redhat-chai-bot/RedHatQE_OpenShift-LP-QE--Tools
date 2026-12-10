@@ -114,7 +114,8 @@ The reusable fixtures and their helpers have one source, the `bsod_fixture.libs`
 - [`conftest.py`](conftest.py) registers every `fxt*` fixture of the modules listed in
   `bsod_fixture.libs.FIXTURE_MODULES`, for this directory only; add a new fixture module to `../bsod_fixture/libs/`
   and to that list. When pytest is pointed at a parent directory (which does not read `pytest--offline.ini`),
-  `conftest.py` puts that parent on the import path itself, so such a run of the unittest modules is unchanged.
+  `conftest.py` adds the same `..` directory to the import path itself, so such a run of the unittest modules is
+  unchanged.
 - Naming follows the team Best Practices: test files `test--<area>.py`, tests `test_<Subject>_<ExpectedBehavior>`,
   fixtures `fxt<Name>`, helper functions in PascalCase, variables in camelCase, single-quoted strings.
 - New tests use synthetic inputs and the fixtures above. Do not add tests that need a cluster, VM, guest, network,
