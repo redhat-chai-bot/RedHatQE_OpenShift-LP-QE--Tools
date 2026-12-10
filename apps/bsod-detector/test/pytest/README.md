@@ -2,8 +2,9 @@
 
 Parametrized pytest tests of the detector's passive helpers, on synthetic inputs only: artifact classification and
 validation, evidence-summary metadata, capture decisions and dump-write progress in
-[`src/scripts/host/reliability.py`](../../src/scripts/host/reliability.py). No cluster, VM, guest, network, credential,
-real crash dump or child process is used, and nothing is crashed or changed outside a temporary directory.
+[`src/scripts/host/reliability.py`](../../src/scripts/host/reliability.py), and the opt-in `fxtBSODdet` fixture with an
+inert process stand-in. No cluster, VM, guest, network, credential, real crash dump or child process is used, and
+nothing is crashed or changed outside a temporary directory.
 
 This suite is separate from [`../run-tests.sh`](../run-tests.sh), which runs the unittest and Bats suites and does not
 run this one. This suite collects only the `test--*.py` files in this directory, never the `test_*.py` unittest modules.
@@ -52,6 +53,7 @@ Arguments after the script name go to pytest:
 | `test--evidence-summary.py` | `write-summary`: required kinds per mode (natural and snapshot recovery; unknown modes are refused), obsolete stage results neither required nor interpreted, checksum manifest (hashes, coverage, malformed, empty and duplicate lines), stage errors, skipped symlinks |
 | `test--decisions.py` | `decision` outcomes and precedence, `AdvanceProgress`, the `progress-step` state file, `ParseDomstats`, and `map-disk` on the shared samples in [`../fixtures/`](../fixtures/) |
 | `test--isolation.py` | The isolation rules below (inert self-tests), and that every fixture is registered |
+| `test--bsoddet.py` | The opt-in `fxtBSODdet` fixture with an inert process stand-in: registration, no start at setup and no teardown, the opt-in for exactly the configured target, target and setting bounds, the exact `bsod-runner.sh` path, arguments and environment (inherited `BSOD_*` and bash startup settings removed), a non-executable runner and a failed start, result, timeout, kill and interruption handling |
 
 ## Isolation
 
@@ -77,8 +79,9 @@ local code.
   `conftest.py` (for example `--noconftest`) errors at setup instead of running unguarded.
 - `fxtOfflineGuard` (autouse, function scope) gives each test an empty `HOME`, a `KUBECONFIG` that does not exist, and no
   Kubernetes service, proxy or SSH agent variables.
-- The suite starts no process. The guard has no exemption for any command, argv or path, and there is no command
-  fixture.
+- The suite starts no process. The guard has no exemption for any command, argv or path. The only fixture that can
+  start one, `fxtBSODdet`, starts `bsod-runner.sh` only when an opt-in test calls `Watch()`; here every such start
+  goes to an inert stand-in (`test--bsoddet.py`), and a real one would be refused.
 - `reliability.py` is imported from its file by
   [`../bsod_fixture/libs/components.py`](../bsod_fixture/libs/components.py) and its commands run in-process;
   importing it runs nothing.
@@ -94,7 +97,7 @@ local code.
 ## Fixtures
 
 The reusable fixtures and their helpers have one source, the `bsod_fixture.libs` package in
-[`../bsod_fixture/libs/`](../bsod_fixture/libs/) (`isolation.py`, `artifacts.py`, `components.py`).
+[`../bsod_fixture/libs/`](../bsod_fixture/libs/) (`isolation.py`, `artifacts.py`, `components.py`, `bsoddet.py`).
 
 | Fixture | Scope | Gives |
 |---|---|---|
@@ -105,6 +108,7 @@ The reusable fixtures and their helpers have one source, the `bsod_fixture.libs`
 | `fxtReliability` | module | `reliability.py` as a module |
 | `fxtRunReliability` | function | `(argList) -> (exit status, JSON output)` for one `reliability.py` command |
 | `fxtSampleFile` | function | `(name) -> path` of a read-only sample in `../fixtures/` |
+| `fxtBSODdet` | function | `FxtObjBSODdet` whose `bsodDet.Watch()` runs `bsod-runner.sh --mode watch` for an opted-in target only; setup starts nothing (see [`../bsod_fixture/README.md`](../bsod_fixture/README.md)) |
 
 ## Conventions
 

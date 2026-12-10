@@ -38,6 +38,12 @@ A separate offline pytest suite for the passive helpers in `reliability.py` (art
 capture decisions) runs with `bash apps/bsod-detector/test/pytest/run-tests--pytest.sh`; see
 [`test/pytest/README.md`](test/pytest/README.md) for setup and selection.
 
+**Opt-in test fixture:** `fxtBSODdet` in `test/bsod_fixture/libs/bsoddet.py` lets a pytest test run one passive
+watch with `bsod-runner.sh --mode watch` against one dedicated test VM. It starts the runner only when the test calls
+`Watch()` and `BSOD_DET__FXT__WATCH_TARGET` names exactly that `<namespace>/<vm>`, and adds no command, option or VM
+lifecycle action of its own; see [`test/bsod_fixture/README.md`](test/bsod_fixture/README.md). The offline pytest
+suite covers it with an inert process stand-in.
+
 **Proof of concept:** The BSOD detector watches for crashes; it does not initiate them. To learn how it validates
 artifacts and produces evidence summaries without crashing a VM, run the offline pytest suite documented in
 [the pytest README](test/pytest/README.md).
@@ -54,6 +60,10 @@ artifacts and produces evidence summaries without crashing a VM, run the offline
 ---
 
 ## Architecture
+
+The runner is started by an operator or CI job, or by the opt-in pytest fixture `fxtBSODdet`; the
+[fixture guide](test/bsod_fixture/README.md#sequence) shows that sequence, including the bridge calls (read-only
+checks; preflight first uploads the validator and its data file).
 
 ```
 ┌────────────────────────────────────────────────────────────┐

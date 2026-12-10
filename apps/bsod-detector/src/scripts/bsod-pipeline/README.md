@@ -157,5 +157,7 @@ It needs `bats` (bats-core), `jq`, `python3` 3.9 or later, `timeout`, `setsid`, 
 ## Related
 
 - [`../host/README.md`](../host/README.md): preflight, watcher, bridge and extraction details.
+- [`../../../test/bsod_fixture/README.md`](../../../test/bsod_fixture/README.md): `fxtBSODdet`, the opt-in pytest
+  fixture that runs this script in watch mode for one authorized target VM.
 - [`../guest/README.md`](../guest/README.md): guest configuration scripts.
 - [`../../../README.md`](../../../README.md): evidence format and analysis.
