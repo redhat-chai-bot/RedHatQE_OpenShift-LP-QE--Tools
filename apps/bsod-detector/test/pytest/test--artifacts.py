@@ -4,8 +4,8 @@ import re
 
 import pytest
 
-from bsod_fixtures import GUARD_FIXTURES
-from bsod_fixtures.artifacts import (
+from bsod_fixture.libs import GUARD_FIXTURES
+from bsod_fixture.libs.artifacts import (
     EXTRACTION_APPLICATION_EVTX,
     EXTRACTION_MEMORY,
     EXTRACTION_SYSTEM_EVTX,
@@ -16,7 +16,7 @@ from bsod_fixtures.artifacts import (
     Pagedu64Bytes,
     PngBytes,
 )
-from bsod_fixtures.components import HOST_DIR
+from bsod_fixture.libs.components import HOST_DIR
 
 pytestmark = pytest.mark.usefixtures(*GUARD_FIXTURES)
 

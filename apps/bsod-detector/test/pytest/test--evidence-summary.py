@@ -3,8 +3,8 @@ import json
 
 import pytest
 
-from bsod_fixtures import GUARD_FIXTURES
-from bsod_fixtures.artifacts import (
+from bsod_fixture.libs import GUARD_FIXTURES
+from bsod_fixture.libs.artifacts import (
     EXTRACTION_SYSTEM_EVTX,
     EvtxBytes,
     ExtractionArchiveBytes,

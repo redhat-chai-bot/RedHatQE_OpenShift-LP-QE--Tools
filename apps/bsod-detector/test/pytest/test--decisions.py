@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from bsod_fixtures import GUARD_FIXTURES
+from bsod_fixture.libs import GUARD_FIXTURES
 
 pytestmark = pytest.mark.usefixtures(*GUARD_FIXTURES)
 

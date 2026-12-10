@@ -1,5 +1,5 @@
 '''
-Self-tests of the suite's isolation (bsod_fixtures/isolation.py).
+Self-tests of the suite's isolation (../bsod_fixture/libs/isolation.py).
 
 Every check is inert, so a missing or broken guard makes it fail without starting a process or opening a socket:
   - a stand-in is recognized by inspection first, and only that recognized stand-in is called, with sentinel arguments;
@@ -16,8 +16,8 @@ import types
 
 import pytest
 
-from bsod_fixtures import FIXTURE_MODULES, GUARD_FIXTURES
-from bsod_fixtures.isolation import (
+from bsod_fixture.libs import FIXTURE_MODULES, GUARD_FIXTURES
+from bsod_fixture.libs.isolation import (
     BLOCKED_AUDIT_EVENTS,
     EXTERNAL_ENV,
     GUARD_STATE,

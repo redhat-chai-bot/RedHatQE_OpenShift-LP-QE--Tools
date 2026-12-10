@@ -33,7 +33,7 @@ cd apps/bsod-detector/test/pytest && PYTHONDONTWRITEBYTECODE=1 python3 -m pytest
 
 Run this way, the suite writes no pytest cache and no bytecode into the repository. Temporary directories are kept only
 for failed tests (`tmp_path_retention_policy = failed`). A run without `PYTHONDONTWRITEBYTECODE=1` can leave
-`__pycache__/` directories here; they are ignored by git and safe to delete.
+`__pycache__/` directories here and under `../bsod_fixture/`; they are ignored by git and safe to delete.
 
 ## Selection
 
@@ -55,10 +55,10 @@ Arguments after the script name go to pytest:
 
 ## Isolation
 
-The rules live in [`bsod_fixtures/isolation.py`](bsod_fixtures/isolation.py). They are checks against accidental
-process or network use by this suite and the code it calls, not a security sandbox: code can still reach the operating
-system in ways they do not see (for example through `ctypes` or a C extension), so the suite runs only trusted local
-code.
+The rules live in [`../bsod_fixture/libs/isolation.py`](../bsod_fixture/libs/isolation.py). They are checks against
+accidental process or network use by this suite and the code it calls, not a security sandbox: code can still reach the
+operating system in ways they do not see (for example through `ctypes` or a C extension), so the suite runs only trusted
+local code.
 
 - `fxtOfflineModuleGuard` (autouse, module scope, so it also covers module-scoped fixtures) refuses, for each whole test
   module:
@@ -79,18 +79,22 @@ code.
   Kubernetes service, proxy or SSH agent variables.
 - The suite starts no process. The guard has no exemption for any command, argv or path, and there is no command
   fixture.
-- `reliability.py` is imported from its file by [`bsod_fixtures/components.py`](bsod_fixtures/components.py) and its
-  commands run in-process; importing it runs nothing.
+- `reliability.py` is imported from its file by
+  [`../bsod_fixture/libs/components.py`](../bsod_fixture/libs/components.py) and its commands run in-process;
+  importing it runs nothing.
 - The self-tests in `test--isolation.py` are inert, so a missing guard makes them fail without starting a process or
   opening a socket: a stand-in is recognized by inspection before it is called, the subprocess helpers run only with
   `Popen` recognized as the stand-in and its real backend replaced by a sentinel, and the audit hook is driven by
   synthetic `sys.audit` events (which perform no operation).
-- All inputs are built by [`bsod_fixtures/artifacts.py`](bsod_fixtures/artifacts.py) (headers, chunk CRCs and ELF
-  program headers only) or read from the shared samples in `../fixtures/`. The one exception is
+- All inputs are built by [`../bsod_fixture/libs/artifacts.py`](../bsod_fixture/libs/artifacts.py) (headers, chunk
+  CRCs and ELF program headers only) or read from the shared samples in `../fixtures/`. The one exception is
   `src/scripts/host/extract--guest-os--crash-info.sh`, read as text only (never run) to compare its file map with the
   archive check.
 
 ## Fixtures
+
+The reusable fixtures and their helpers have one source, the `bsod_fixture.libs` package in
+[`../bsod_fixture/libs/`](../bsod_fixture/libs/) (`isolation.py`, `artifacts.py`, `components.py`).
 
 | Fixture | Scope | Gives |
 |---|---|---|
@@ -104,11 +108,13 @@ code.
 
 ## Conventions
 
-- Configuration: [`pytest--offline.ini`](pytest--offline.ini) (`testpaths` this directory, `python_files = test--*.py`,
-  `--import-mode=importlib`, no cache provider, strict markers and configuration, warnings are errors). Register any
-  new marker there.
-- [`conftest.py`](conftest.py) registers every `fxt*` fixture of the modules listed in `bsod_fixtures.FIXTURE_MODULES`,
-  for this directory only; add a new fixture module to that list.
+- Configuration: [`pytest--offline.ini`](pytest--offline.ini) (`testpaths` this directory, `pythonpath` its parent so
+  `bsod_fixture.libs` imports, `python_files = test--*.py`, `--import-mode=importlib`, no cache provider, strict
+  markers and configuration, warnings are errors). Register any new marker there.
+- [`conftest.py`](conftest.py) registers every `fxt*` fixture of the modules listed in
+  `bsod_fixture.libs.FIXTURE_MODULES`, for this directory only; add a new fixture module to `../bsod_fixture/libs/`
+  and to that list. When pytest is pointed at a parent directory (which does not read `pytest--offline.ini`),
+  `conftest.py` puts that parent on the import path itself, so such a run of the unittest modules is unchanged.
 - Naming follows the team Best Practices: test files `test--<area>.py`, tests `test_<Subject>_<ExpectedBehavior>`,
   fixtures `fxt<Name>`, helper functions in PascalCase, variables in camelCase, single-quoted strings.
 - New tests use synthetic inputs and the fixtures above. Do not add tests that need a cluster, VM, guest, network,
