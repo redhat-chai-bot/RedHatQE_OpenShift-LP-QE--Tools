@@ -39,6 +39,10 @@ A separate offline pytest suite for the passive helpers in `reliability.py` (art
 capture decisions) runs with `bash apps/bsod-detector/test/pytest/run-tests--pytest.sh`; see
 [`test/pytest/README.md`](test/pytest/README.md) for setup and selection.
 
+**Proof of concept:** The BSOD detector watches for crashes; it does not initiate them. To learn how it validates
+artifacts and produces evidence summaries without crashing a VM, run the offline pytest suite documented in
+[the pytest README](test/pytest/README.md).
+
 ---
 
 ## What the Pipeline Does
