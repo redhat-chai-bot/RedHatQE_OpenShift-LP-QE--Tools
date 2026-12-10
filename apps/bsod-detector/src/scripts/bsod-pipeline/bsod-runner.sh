@@ -24,9 +24,13 @@ Environment:
                                              Passed to the watcher as BSOD_DET__TIMEOUT__ARMED; a different
                                              BSOD_DET__TIMEOUT__ARMED is refused.
     BSOD_DET__EVIDENCE__DIR                  Existing evidence mount, not a symlink (default: /mnt/persistent-bsod-evidence).
-    BSOD_DET__RECOVERY__IMAGE                Recovery image, digest-pinned (IMAGE@sha256:DIGEST) as preflight requires.
+    BSOD_DET__RECOVERY__IMAGE                Recovery image, digest-pinned (IMAGE[:TAG]@sha256:DIGEST) as preflight requires;
+                                             used as given. When unset or empty, quay.io/konveyor/oadp-vmfr-access:latest is
+                                             resolved once per run with `skopeo inspect` to its current digest, and the
+                                             run stops if that lookup fails or returns no valid digest.
     BSOD_EVIDENCE_VOLUME_KIND, BSOD_DET__EVIDENCE__STORAGE_ID, BSOD_DET__MEMORY__DUMP_PVC, BSOD_DET__SNAPSHOT__CLASS,
-    BSOD_DET__READY__TIMEOUT (300), BSOD_DET__PREFLIGHT__TIMEOUT (1800)  Optional overrides.
+    BSOD_DET__READY__TIMEOUT (300), BSOD_DET__PREFLIGHT__TIMEOUT (1800),
+    BSOD_DET__RECOVERY__RESOLVE_TIMEOUT (60)  Optional overrides.
     BSOD_DET__GUEST_AGENT__BIN               Optional guest-agent.py replacement, also read by preflight. Intentional
                                              mode needs its exec-crash, which bridge--host-guest.py does not provide.
     The watcher's other settings still apply. See README.md next to this script.
@@ -48,9 +52,12 @@ typeset evidenceKind="${BSOD_EVIDENCE_VOLUME_KIND:-pvc}"
 typeset evidenceId="${BSOD_DET__EVIDENCE__STORAGE_ID:-shared-bsod-evidence}"
 typeset memoryPvc="${BSOD_DET__MEMORY__DUMP_PVC:-${vm}-memdump}"
 typeset snapClass="${BSOD_DET__SNAPSHOT__CLASS:-ocs-storagecluster-rbdplugin-snapclass}"
-typeset recoveryImage="${BSOD_DET__RECOVERY__IMAGE:-quay.io/konveyor/oadp-vmfr-access:latest@sha256:e26c74ce8957768bd0bca7fdec01e28874c834cfdbea6fb9e8a5136ec7548cf0}"
+# The trusted recovery image repository's tag that is resolved to a digest below when BSOD_DET__RECOVERY__IMAGE is unset.
+typeset recoveryRef='quay.io/konveyor/oadp-vmfr-access:latest'
+typeset recoveryImage="${BSOD_DET__RECOVERY__IMAGE:-}"
 typeset readyTimeout="${BSOD_DET__READY__TIMEOUT:-300}"
 typeset preflightTimeout="${BSOD_DET__PREFLIGHT__TIMEOUT:-1800}"
+typeset resolveTimeout="${BSOD_DET__RECOVERY__RESOLVE_TIMEOUT:-60}"
 typeset nmfGuest='C:\Temp\nmf\notmyfaultc64.exe'
 # Same patterns preflight-rhov.sh enforces (ValidName, evidence storage ID, positive integer values).
 typeset dnsLabelRe='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$' evidenceIdRe='^[A-Za-z0-9][A-Za-z0-9._:/-]+$' posIntRe='^[1-9][0-9]*$'
@@ -112,10 +119,11 @@ esac
 # Everything below up to `mkdir` fails closed before any file, cluster or guest change.
 [[ "${vm}" =~ ${dnsLabelRe} && "${ns}" =~ ${dnsLabelRe} ]] ||
     Die "BSOD_DET__VM__NAME and BSOD_DET__NAMESPACE must identify the disposable RHOV test VM as Kubernetes DNS labels (got: '${ns}/${vm}')"
-[[ "${readyTimeout}" =~ ${posIntRe} && "${preflightTimeout}" =~ ${posIntRe} ]] ||
-    Die 'BSOD_DET__READY__TIMEOUT and BSOD_DET__PREFLIGHT__TIMEOUT must be positive integers'
-[[ "${recoveryImage}" =~ @sha256:[0-9a-fA-F]{64}$ ]] ||
-    Die "BSOD_DET__RECOVERY__IMAGE must be digest-pinned (IMAGE@sha256:<64 hex digits>) as preflight requires (got: '${recoveryImage}')"
+[[ "${readyTimeout}" =~ ${posIntRe} && "${preflightTimeout}" =~ ${posIntRe} && "${resolveTimeout}" =~ ${posIntRe} ]] ||
+    Die 'BSOD_DET__READY__TIMEOUT, BSOD_DET__PREFLIGHT__TIMEOUT and BSOD_DET__RECOVERY__RESOLVE_TIMEOUT must be positive integers'
+# An explicit image is used as given, without a lookup, so it must already be pinned.
+[ -z "${recoveryImage}" ] || [[ "${recoveryImage}" =~ @sha256:[0-9a-fA-F]{64}$ ]] ||
+    Die "BSOD_DET__RECOVERY__IMAGE must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>) or unset (got: '${recoveryImage}')"
 [[ "${snapClass}" =~ ${dnsLabelRe} && "${memoryPvc}" =~ ${dnsLabelRe} ]] ||
     Die "BSOD_DET__SNAPSHOT__CLASS and BSOD_DET__MEMORY__DUMP_PVC must be Kubernetes DNS labels (got: '${snapClass}', '${memoryPvc}')"
 [[ "${evidenceKind}" =~ ^(pvc|network|csi)$ && "${evidenceId}" =~ ${evidenceIdRe} ]] ||
@@ -139,6 +147,17 @@ armedTimeout="${armedTimeout:-3600}"
 # instead of being replaced silently.
 [ -z "${BSOD_DET__TIMEOUT__ARMED:-}" ] || [ "${BSOD_DET__TIMEOUT__ARMED}" = "${armedTimeout}" ] ||
     Die "BSOD_DET__TIMEOUT__ARMED ('${BSOD_DET__TIMEOUT__ARMED}') differs from the watcher deadline ${armedTimeout}s; unset it or set BSOD_DET__ARMED__TIMEOUT"
+# Without an explicit image, the trusted repository's :latest tag is resolved once, here, and that exact pinned reference
+# goes to preflight and the watcher. A failed, timed-out or malformed lookup stops the run; there is no fallback to the
+# unpinned tag. skopeo uses its own registry configuration and certificate verification.
+if [ -z "${recoveryImage}" ]; then
+    typeset recoveryDigest='' pinHint='or set BSOD_DET__RECOVERY__IMAGE to a digest-pinned image'
+    recoveryDigest="$(RunTimed "${resolveTimeout}" skopeo inspect --no-tags --format '{{.Digest}}' "docker://${recoveryRef}")" ||
+        Die "cannot resolve ${recoveryRef} to a digest (status $?; 124: BSOD_DET__RECOVERY__RESOLVE_TIMEOUT expired); ${pinHint}"
+    [[ "${recoveryDigest}" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+        Die "resolving ${recoveryRef} returned no valid digest (got: '${recoveryDigest}'); ${pinHint}"
+    recoveryImage="${recoveryRef}@${recoveryDigest}"
+fi
 
 typeset runId=''; runId="$(date -u +%Y%m%dT%H%M%SZ)-${mode}-$$-${RANDOM}"
 typeset outDir="${evidenceRoot}/${runId}"

@@ -32,7 +32,8 @@ commands; `intentional` mode needs its `exec-crash`, which `bridge--host-guest.p
   `ocs-storagecluster-rbdplugin-snapclass`) whose driver matches the system disk's provisioner.
 - **Host tools**: `bash`, `oc` (logged in to the cluster), `jq`, `python3`, `timeout`, `setsid`, `findmnt`,
   `realpath`, `sha256sum`, `sync`, and `virtctl` with the `memory-dump`, `vmexport`, `vnc`, `stop` and `guestfs`
-  commands. Preflight (and, for `setsid`, the watcher) stops when a required tool is missing.
+  commands. Preflight (and, for `setsid`, the watcher) stops when a required tool is missing. Without
+  `BSOD_DET__RECOVERY__IMAGE`, the runner also needs `skopeo` with read access to `quay.io`.
 - **Cluster access**: preflight checks the RBAC it relies on with `oc auth can-i` in the VM's namespace, including the
   `pods/portforward` permission the memory-dump download needs. The watcher and extraction also request memory dumps,
   create and delete VirtualMachineExports, take VNC screenshots, stop the VM and run a `virtctl guestfs` helper Pod;
@@ -41,13 +42,18 @@ commands; `intentional` mode needs its `exec-crash`, which `bridge--host-guest.p
   directory, not a symlink; it does not have to be a mount point. Preflight checks the filesystem that contains it
   (`findmnt -T`): not `overlay`, `tmpfs`, `ramfs` or `rootfs`, a network filesystem for evidence kind `network`, and at
   least `BSOD_DET__EVIDENCE__MIN_FREE_GIB` (default 20) GiB free.
-- **Recovery image**: `BSOD_DET__RECOVERY__IMAGE` must be digest-pinned (`IMAGE@sha256:<64 hex digits>`). The
-  default is a pinned `quay.io/konveyor/oadp-vmfr-access` image.
+- **Recovery image**: preflight and the watcher always receive a digest-pinned reference. A digest-pinned
+  `BSOD_DET__RECOVERY__IMAGE` (`IMAGE[:TAG]@sha256:<64 hex digits>`) is used as given, without a lookup; any other
+  value is refused. When it is unset or empty, the runner resolves `quay.io/konveyor/oadp-vmfr-access:latest` once per run with
+  `skopeo inspect` (bounded by `BSOD_DET__RECOVERY__RESOLVE_TIMEOUT`, default 60 seconds) and passes
+  `quay.io/konveyor/oadp-vmfr-access:latest@<digest>` to both. A failed or timed-out lookup, or an answer that is not
+  a `sha256:` digest, stops the run before the run directory is created; the unpinned tag is never used. skopeo uses
+  its usual registry configuration and certificate verification; the runner adds no credentials.
 
 Before it creates the run directory or contacts the cluster or guest, the runner checks the mode and crash type, that
 the namespace, VM, snapshot class and memory-dump PVC names are Kubernetes DNS labels, the evidence volume kind and
-storage ID, the timeouts, the image digest, that the evidence directory exists and is not a symlink, and the
-confirmation.
+storage ID, the timeouts, the digest of an explicit recovery image, that the evidence directory exists and is not a
+symlink, and the confirmation; it then resolves the default recovery image when no explicit one is set.
 
 ## Passive Watch Usage
 
@@ -112,7 +118,8 @@ The helpers write `recovery-metadata.json` (preflight), `watcher-ready`, `watche
 | `watch mode without a terminal requires BSOD_DET__ARMED__TIMEOUT` or `no watch timeout was entered` | Set an explicit deadline for unattended runs, or answer the prompt. |
 | `must be positive integers` or `must be a positive integer` | Timeouts are whole seconds greater than zero. |
 | `BSOD_DET__TIMEOUT__ARMED (...) differs from the watcher deadline` | Unset `BSOD_DET__TIMEOUT__ARMED`, or give it the same value; the runner's deadline is `BSOD_DET__ARMED__TIMEOUT`. |
-| `must be digest-pinned` | Use `IMAGE@sha256:<64 hex digits>` in `BSOD_DET__RECOVERY__IMAGE`. |
+| `must be digest-pinned` | Use `IMAGE[:TAG]@sha256:<64 hex digits>` in `BSOD_DET__RECOVERY__IMAGE`, or unset it to use the current digest of `quay.io/konveyor/oadp-vmfr-access:latest`. |
+| `cannot resolve quay.io/konveyor/oadp-vmfr-access:latest to a digest` or `returned no valid digest` | The default recovery image lookup failed (124: `BSOD_DET__RECOVERY__RESOLVE_TIMEOUT` expired; 127: `skopeo` is missing). Check `skopeo inspect docker://quay.io/konveyor/oadp-vmfr-access:latest`, or set a digest-pinned `BSOD_DET__RECOVERY__IMAGE`. Nothing was created. |
 | `must be Kubernetes DNS labels` or `must be pvc, network or csi` | Fix the snapshot class, memory-dump PVC, evidence volume kind or storage ID override. |
 | `evidence mount must be an existing non-symlink directory` | Create the evidence directory (it need not be a mount point), or point `BSOD_DET__EVIDENCE__DIR` at its real path. |
 | `preflight failed with status N` | The preceding `preflight-rhov: ERROR:` line names the refused check (for example `guest crash settings do not match the golden image` or `reviewed NotMyFault binary is missing`). 124 means `BSOD_DET__PREFLIGHT__TIMEOUT` expired. |
@@ -126,10 +133,12 @@ The helpers write `recovery-metadata.json` (preflight), `watcher-ready`, `watche
 ## Tests
 
 [`test/test-bsod-runner.bats`](../../../test/test-bsod-runner.bats) covers argument, confirmation, prompt, input and
-timeout validation, both modes, failure paths, `SIGINT`/`SIGTERM` handling, and contract runs against the real
-`preflight-rhov.sh` and `bsod-watcher.sh`, whose arming ping runs the real `bridge--host-guest.py`. Every cluster,
-guest and `virtctl` command is a local mock in a cleared environment; no cluster or VM is contacted. The default
-driver `test/run-tests.sh` runs it with the other suites; to run it alone from the repository root:
+timeout validation, recovery image resolution (pinned overrides, one default lookup for an unset or empty value,
+failed, slow and malformed answers), both modes, failure paths, `SIGINT`/`SIGTERM` handling, and contract runs against
+the real `preflight-rhov.sh` and `bsod-watcher.sh`, whose arming ping runs the real `bridge--host-guest.py`. Every
+cluster, guest, `virtctl` and `skopeo` command is a local mock in a cleared environment; no cluster, VM or registry is
+contacted. The default driver `test/run-tests.sh` runs it with the other suites; to run it alone from the repository
+root:
 
 ```bash
 bats apps/bsod-detector/test/test-bsod-runner.bats

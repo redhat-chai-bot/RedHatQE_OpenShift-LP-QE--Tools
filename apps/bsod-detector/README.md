@@ -748,10 +748,9 @@ Lifecycle tests mock virtctl and oc; they do not prove scheduling, KVM availabil
 export BSOD_DET__VM__NAME=<your-vm-name>
 export BSOD_DET__NAMESPACE=<your-namespace>
 export BSOD_DET__CONFIRM_TARGET=<your-vm-name>
-export BSOD_DET__RECOVERY__IMAGE="quay.io/konveyor/oadp-vmfr-access:latest@sha256:<digest>"
-
-# Get current digest:
-# skopeo inspect docker://quay.io/konveyor/oadp-vmfr-access:latest | jq -r '.Digest'
+# Optional: a digest-pinned recovery image. When unset or empty, the runner resolves
+# quay.io/konveyor/oadp-vmfr-access:latest to its current digest once per run (needs skopeo).
+# export BSOD_DET__RECOVERY__IMAGE="quay.io/konveyor/oadp-vmfr-access:latest@sha256:<digest>"
 
 # Intentional mode needs NotMyFault at C:\Temp\nmf\notmyfaultc64.exe on the guest; the runner does not stage it.
 bash src/scripts/bsod-pipeline/bsod-runner.sh --mode intentional 0x01
@@ -774,7 +773,8 @@ tail -30 $run/watcher.log
 ```
 bsod-pipeline/bsod-runner.sh --mode intentional <crashType> | --mode watch
   │
-  ├── Mode, crash type, confirmation, names, image digest and evidence mount checked before any cluster call
+  ├── Mode, crash type, confirmation, names, explicit image digest and evidence mount checked before any cluster call
+  ├── Default recovery image: quay.io/konveyor/oadp-vmfr-access:latest resolved once to its digest (skopeo); no fallback
   ├── preflight-rhov.sh (intentional: --require-trigger, NotMyFault must already be on the guest)
   │               ├── Auto-create memory-dump PVC if missing
   │               ├── Auto-create evidence PVC if missing
@@ -916,4 +916,5 @@ apps/bsod-detector/
 | `BSOD_DET__READY__TIMEOUT` | No | `300` | Watcher readiness timeout |
 | `BSOD_DET__PREFLIGHT__TIMEOUT` | No | `1800` | Timeout of the whole preflight run in `bsod-runner.sh`; a watcher that runs preflight itself defaults to `300` |
 | `BSOD_DET__GUEST_FS__CTR_IMG` | No | Pinned nightly tag | `virtctl guestfs` image; no legacy fallback |
-| `BSOD_DET__RECOVERY__IMAGE` | No | — | Digest-pinned recovery image |
+| `BSOD_DET__RECOVERY__IMAGE` | No | Unset or empty: `quay.io/konveyor/oadp-vmfr-access:latest` resolved to its digest once per run | Digest-pinned recovery image, used as given without a lookup |
+| `BSOD_DET__RECOVERY__RESOLVE_TIMEOUT` | No | `60` | Seconds `bsod-runner.sh` allows the default recovery image lookup |

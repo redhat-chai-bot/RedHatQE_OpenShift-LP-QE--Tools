@@ -1,6 +1,6 @@
 #!/usr/bin/env bats
-# Offline tests for src/scripts/bsod-pipeline/bsod-runner.sh. Every cluster, guest and virtctl command is a
-# local mock, runs use a cleared environment (no in-cluster or kubeconfig credentials) and stdin is not a
+# Offline tests for src/scripts/bsod-pipeline/bsod-runner.sh. Every cluster, guest, virtctl and registry (skopeo)
+# command is a local mock, runs use a cleared environment (no in-cluster or kubeconfig credentials) and stdin is not a
 # terminal unless a test drives a pseudo-terminal. No VM is crashed and no cluster or guest is contacted.
 # test/run-tests.sh runs it with the other suites; to run it alone:
 #   bats apps/bsod-detector/test/test-bsod-runner.bats
@@ -16,7 +16,11 @@ setup() {
   callLog="$BATS_TMPDIR/calls.log"
   evidenceRoot="$BATS_TMPDIR/evidence"
   runStdin=/dev/null
-  defaultImage='quay.io/konveyor/oadp-vmfr-access:latest@sha256:e26c74ce8957768bd0bca7fdec01e28874c834cfdbea6fb9e8a5136ec7548cf0'
+  # The synthetic digest the skopeo mock reports for the recovery image, and the reference the runner builds from it.
+  recoveryRef='quay.io/konveyor/oadp-vmfr-access:latest'
+  mockDigest="sha256:$(printf 'c%.0s' {1..64})"
+  defaultImage="${recoveryRef}@${mockDigest}"
+  resolveCall="skopeo inspect --no-tags --format {{.Digest}} docker://${recoveryRef}"
   mkdir -p "$mockBin" "$evidenceRoot"
   : > "$callLog"
   runEnvArr=()
@@ -104,6 +108,15 @@ case "$1" in
   *) echo "unexpected guest-agent: $*" >&2; exit 91 ;;
 esac
 EOF
+  # Registry lookup: records the call and prints SKOPEO_OUTPUT (default: the synthetic MOCK_DIGEST); it always shadows
+  # any installed skopeo, so no registry is contacted.
+  cat > "$mockBin/skopeo" <<'EOF'
+#!/usr/bin/env bash
+printf 'skopeo %s\n' "$*" >> "$CALL_LOG"
+[[ -z "${SKOPEO_SLEEP:-}" ]] || exec sleep "$SKOPEO_SLEEP"
+printf '%s\n' "${SKOPEO_OUTPUT-$MOCK_DIGEST}"
+exit "${SKOPEO_STATUS:-0}"
+EOF
   # Preflight downloads the guest agent installer only when the guest agent does not answer; no download is made here.
   cat > "$mockBin/curl" <<'EOF'
 #!/usr/bin/env bash
@@ -116,7 +129,7 @@ EOF
 if [[ "${1:-}" == -c && ( "${2:-}" == 'import Evtx.Evtx' || "${2:-}" == 'import volatility3' ) ]]; then exit 0; fi
 exec "$REAL_PYTHON" "$@"
 EOF
-  chmod +x "$mockBin/oc" "$mockBin/virtctl" "$mockBin/guest-agent" "$mockBin/curl" "$mockBin/python3"
+  chmod +x "$mockBin/oc" "$mockBin/virtctl" "$mockBin/guest-agent" "$mockBin/skopeo" "$mockBin/curl" "$mockBin/python3"
 }
 
 # Copies the runner into an isolated app tree whose host helpers are recording stubs.
@@ -189,7 +202,7 @@ EOF
 # SetRunnerEnv: the cleared runner environment (mocks first on PATH, no cluster credentials) plus runEnvArr.
 SetRunnerEnv() {
   runnerEnvArr=(PATH="$mockBin:$PATH" HOME="$BATS_TMPDIR" TMPDIR="$BATS_TMPDIR" KUBECONFIG="$BATS_TMPDIR/no-kubeconfig"
-    REAL_PYTHON="$REAL_PYTHON" CALL_LOG="$callLog" FIXTURE_DIR="$fixtures" CRASH_MARKER="$BATS_TMPDIR/crashed"
+    REAL_PYTHON="$REAL_PYTHON" CALL_LOG="$callLog" FIXTURE_DIR="$fixtures" CRASH_MARKER="$BATS_TMPDIR/crashed" MOCK_DIGEST="$mockDigest"
     EVIDENCE_ROOT="$evidenceRoot" BSOD_DET__GUEST_AGENT__BIN="$mockBin/guest-agent" BSOD_DET__NAMESPACE=fixture-ns
     BSOD_DET__VM__NAME=fixture-vm BSOD_DET__EVIDENCE__DIR="$evidenceRoot" "${runEnvArr[@]}")
 }
@@ -361,6 +374,11 @@ AssertNoSideEffects() {
   [ "$status" -eq 1 ]; [[ "$output" == *'must be positive integers'* ]]
   AssertNoSideEffects
 
+  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__RECOVERY__RESOLVE_TIMEOUT=0)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 1 ]; [[ "$output" == *'BSOD_DET__RECOVERY__RESOLVE_TIMEOUT must be positive integers'* ]]
+  AssertNoSideEffects
+
   runEnvArr=()
   RunRunner "$stubRunner" --mode watch
   [ "$status" -eq 1 ]; [[ "$output" == *'watch mode without a terminal requires BSOD_DET__ARMED__TIMEOUT'* ]]
@@ -386,12 +404,12 @@ AssertNoSideEffects() {
 @test 'names, recovery image digest and evidence settings are validated before the run directory or any call' {
   MakeStubTree
   ln -s "$evidenceRoot" "$BATS_TMPDIR/evidence-link"
-  typeset digest='e26c74ce8957768bd0bca7fdec01e28874c834cfdbea6fb9e8a5136ec7548cf0'
+  typeset digest=''; digest="$(printf 'e%.0s' {1..64})"
   typeset item='' message='' mode=''
   typeset -a caseArr=(
     "intentional|BSOD_DET__VM__NAME=Fixture_VM|must identify the disposable RHOV test VM as Kubernetes DNS labels (got: 'fixture-ns/Fixture_VM')"
     'watch|BSOD_DET__NAMESPACE=../fixture-ns|must identify the disposable RHOV test VM as Kubernetes DNS labels'
-    "intentional|BSOD_DET__RECOVERY__IMAGE=quay.io/konveyor/oadp-vmfr-access:latest|must be digest-pinned (IMAGE@sha256:<64 hex digits>)"
+    "intentional|BSOD_DET__RECOVERY__IMAGE=${recoveryRef}|must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>) or unset (got: '${recoveryRef}')"
     'watch|BSOD_DET__RECOVERY__IMAGE=registry.test/recovery@sha256:abc|BSOD_DET__RECOVERY__IMAGE must be digest-pinned'
     "watch|BSOD_DET__RECOVERY__IMAGE=registry.test/recovery@sha256:${digest}-extra|BSOD_DET__RECOVERY__IMAGE must be digest-pinned"
     "watch|BSOD_DET__SNAPSHOT__CLASS=Fixture_Class|must be Kubernetes DNS labels (got: 'Fixture_Class', 'fixture-vm-memdump')"
@@ -427,6 +445,10 @@ AssertNoSideEffects() {
   commonArgs+=" --run-id $runId --evidence-mount $evidenceRoot --evidence-volume-kind pvc"
   commonArgs+=" --evidence-storage-id shared-bsod-evidence --snap-class ocs-storagecluster-rbdplugin-snapclass"
   commonArgs+=" --recovery-image $defaultImage --memory-dump-pvc fixture-vm-memdump"
+  # Without an override the recovery image is resolved exactly once, before preflight, and preflight and the watcher
+  # both receive that one pinned reference.
+  [ "$(grep -c '^skopeo ' "$callLog")" -eq 1 ]; grep -qxF "$resolveCall" "$callLog"
+  [ "$(LineOf 'skopeo ')" -lt "$(LineOf 'preflight ')" ]
   grep -qxF "preflight $commonArgs --require-trigger" "$callLog"
   grep -qxF "watcher $commonArgs --ready-file $outDir/watcher-ready --intentional" "$callLog"
   grep -qxF 'watcher-env armedTimeout=3600' "$callLog"
@@ -454,14 +476,76 @@ AssertNoSideEffects() {
   [[ "$output" == *'evidence verified in'*'VM fixture-ns/fixture-vm left Stopped.'* ]]
   typeset runId=''; runId="$(RunId)"
   [[ "$runId" == *-watch-* ]]
+  # A pinned override is used as given, without a registry lookup, by preflight and the watcher.
   grep -qE "^preflight .* --recovery-image $image --memory-dump-pvc fixture-vm-memdump\$" "$callLog"
+  grep -qE "^watcher .* --recovery-image $image --memory-dump-pvc fixture-vm-memdump " "$callLog"
   grep -q "^watcher .* --ready-file $evidenceRoot/$runId/watcher-ready\$" "$callLog"
   grep -qF -- "--out $evidenceRoot/$runId --metadata $evidenceRoot/$runId/recovery-metadata.json" "$callLog"
   grep -qF -- "--evidence-mount $evidenceRoot --evidence-volume-kind" "$callLog"
   [ "$(grep -o -- '--recovery-image' <<< "$(grep '^watcher ' "$callLog")" | wc -l)" -eq 1 ]
   grep -qxF 'watcher-env armedTimeout=120' "$callLog"
   grep -qxF "oc-patch-tail '' fixture-ns_fixture-vm" "$callLog"
-  RefuteCall 'require-trigger|--intentional|Remove-Item|exec-crash|^virtctl |^oc-no-request-timeout '
+  RefuteCall 'require-trigger|--intentional|Remove-Item|exec-crash|^virtctl |^oc-no-request-timeout |^skopeo '
+}
+
+@test 'a failed, slow, unavailable or malformed recovery image lookup stops the run before any run directory or cluster call' {
+  MakeStubTree
+  typeset item='' message='' hex=''
+  typeset -i started=0
+  hex="$(printf 'd%.0s' {1..64})"
+  typeset -a caseArr=(
+    "SKOPEO_STATUS=1|cannot resolve ${recoveryRef} to a digest (status 1;"
+    "SKOPEO_STATUS=127|cannot resolve ${recoveryRef} to a digest (status 127;"
+    "SKOPEO_SLEEP=30|cannot resolve ${recoveryRef} to a digest (status 124; 124: BSOD_DET__RECOVERY__RESOLVE_TIMEOUT expired)"
+    "SKOPEO_OUTPUT=|returned no valid digest (got: '')"
+    "SKOPEO_OUTPUT=latest|returned no valid digest (got: 'latest')"
+    "SKOPEO_OUTPUT=sha256:abc|returned no valid digest (got: 'sha256:abc')"
+    "SKOPEO_OUTPUT=sha256:${hex}0|returned no valid digest"
+    "SKOPEO_OUTPUT=sha256:${hex^^}|returned no valid digest"
+    "SKOPEO_OUTPUT=sha256:${hex}"$'\n'"sha256:${hex}|returned no valid digest"
+    "SKOPEO_OUTPUT=${recoveryRef}@sha256:${hex}|returned no valid digest"
+  )
+  for item in "${caseArr[@]}"; do
+    message="${item#*|}"
+    ResetRun
+    runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__RECOVERY__RESOLVE_TIMEOUT=1 "${item%%|*}")
+    started=SECONDS
+    RunRunner "$stubRunner" --mode watch
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"$message"* ]]
+    # The 30-second lookup is cut off by the 1-second bound (plus at most the 5-second kill grace).
+    [ "$((SECONDS - started))" -lt 15 ]
+    # One lookup and nothing else: no preflight, cluster or guest call and no run directory; the unpinned tag is never used.
+    [ "$(wc -l < "$callLog")" -eq 1 ]; grep -qxF "$resolveCall" "$callLog"
+    [ -z "$(find "$evidenceRoot" -mindepth 1 -print -quit)" ]
+  done
+
+  # Intentional mode stops at the same point, before any guest command.
+  ResetRun
+  runEnvArr=(BSOD_DET__CONFIRM_TARGET=fixture-vm SKOPEO_STATUS=1)
+  RunRunner "$stubRunner" --mode intentional 0x01
+  [ "$status" -eq 1 ]; [[ "$output" == *"cannot resolve ${recoveryRef} to a digest"* ]]
+  [ "$(wc -l < "$callLog")" -eq 1 ]; grep -qxF "$resolveCall" "$callLog"
+  [ -z "$(find "$evidenceRoot" -mindepth 1 -print -quit)" ]
+}
+
+@test 'an empty BSOD_DET__RECOVERY__IMAGE resolves the default once; a pinned override with a tag is used as given' {
+  MakeStubTree
+  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__RECOVERY__IMAGE=)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^skopeo ' "$callLog")" -eq 1 ]; grep -qxF "$resolveCall" "$callLog"
+  grep -qF -- "--recovery-image $defaultImage --memory-dump-pvc" <<< "$(grep '^preflight ' "$callLog")"
+  grep -qF -- "--recovery-image $defaultImage --memory-dump-pvc" <<< "$(grep '^watcher ' "$callLog")"
+
+  ResetRun
+  typeset image=''; image="registry.test/recovery:v1@sha256:$(printf 'f%.0s' {1..64})"
+  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__RECOVERY__IMAGE="$image")
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 0 ]
+  grep -qF -- "--recovery-image $image --memory-dump-pvc" <<< "$(grep '^preflight ' "$callLog")"
+  grep -qF -- "--recovery-image $image --memory-dump-pvc" <<< "$(grep '^watcher ' "$callLog")"
+  RefuteCall '^skopeo '
 }
 
 @test 'failures before arming stop the run without starting the watcher' {
@@ -683,7 +767,7 @@ AssertWatcherHandoff() {
   [ ! -e "$evidenceRoot/$(RunId)/watcher.log" ]
 
   ResetRun
-  UseRealHelpers BSOD_DET__CONFIRM_TARGET=fixture-vm BSOD_DET__RECOVERY__IMAGE='quay.io/konveyor/oadp-vmfr-access:latest'
+  UseRealHelpers BSOD_DET__CONFIRM_TARGET=fixture-vm BSOD_DET__RECOVERY__IMAGE="$recoveryRef"
   RunRunner "$runner" --mode intentional 0x01
   [ "$status" -eq 1 ]; [[ "$output" == *'BSOD_DET__RECOVERY__IMAGE must be digest-pinned'* ]]
   AssertNoSideEffects

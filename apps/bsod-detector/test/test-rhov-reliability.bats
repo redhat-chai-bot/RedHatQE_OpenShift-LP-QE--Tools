@@ -113,7 +113,7 @@ MakePreflightTree() {
   preflightBin="$srcRoot/scripts/host/preflight-rhov.sh"
 }
 
-# Default recovery image: tag plus digest, the shape bsod-runner.sh passes.
+# Default recovery image: tag plus digest, the shape bsod-runner.sh passes after resolving its default image.
 FIXTURE_IMAGE='registry.test/recovery:latest@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 
 # Optional inputs: preflightBin (default: in-tree script), validatorOverride (unset: the inert fixture;
@@ -274,9 +274,9 @@ RunPreflight() {
     [ ! -e "$OC_LOG" ]; [ ! -e "$BATS_TMPDIR/virtctl.log" ]; [ ! -e "$BATS_TMPDIR/findmnt.log" ]
     [ ! -e "$BATS_TMPDIR/guest-agent.log" ]; [ ! -e "$preflightOut" ]
   done
-  # The default image bsod-runner.sh passes (tag plus digest) with a run ID in its format reaches the probe
-  # Pod and the metadata unchanged, next to the fields the runner and bsod-watcher.sh read.
-  recoveryImage='quay.io/konveyor/oadp-vmfr-access:latest@sha256:e26c74ce8957768bd0bca7fdec01e28874c834cfdbea6fb9e8a5136ec7548cf0'
+  # The shape bsod-runner.sh passes after resolving its default image (tag plus digest; a synthetic digest here) with a run
+  # ID in its format reaches the probe Pod and the metadata unchanged, next to the fields the runner and bsod-watcher.sh read.
+  recoveryImage="quay.io/konveyor/oadp-vmfr-access:latest@${digest}"
   preflightRunId=20261208T101500Z-intentional-4242-17; preflightOut="$EVIDENCE_ROOT/$preflightRunId"; mkdir "$preflightOut"
   RunPreflight
   [ "$status" -eq 0 ]

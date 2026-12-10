@@ -148,9 +148,9 @@ reachable, or the `get` verb that WebSocket port-forward requests are authorized
 
 **Recovery image**: `--recovery-image` (or `BSOD_DET__RECOVERY__IMAGE`) must be digest-pinned: it must end in
 `@sha256:<64 hex digits>`, optionally after a tag (`IMAGE:TAG@sha256:DIGEST`, the form that `bsod-runner.sh`
-passes by default). Any other reference, such as a tag alone, is refused in the `config` phase, before any cluster call or
-file change. It is used only for the probe Pod and recorded unchanged in the metadata. Offline extraction selects its own image
-(`BSOD_DET__GUEST_FS__CTR_IMG`).
+passes after it resolves its default image to the current digest at run time). Any other reference, such as a tag
+alone, is refused in the `config` phase, before any cluster call or file change. It is used only for the probe Pod and
+recorded unchanged in the metadata. Offline extraction selects its own image (`BSOD_DET__GUEST_FS__CTR_IMG`).
 
 **Environment variables**:
 
