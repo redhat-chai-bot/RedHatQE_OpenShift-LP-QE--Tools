@@ -30,5 +30,4 @@ bats \
   "${testDir}/test-cross-references.bats" \
   "${testDir}/test-host-signals.bats" \
   "${testDir}/test-json-validation.bats" \
-  "${testDir}/test-parse-dump-header.bats" \
   "${testDir}/test-rhov-reliability.bats"

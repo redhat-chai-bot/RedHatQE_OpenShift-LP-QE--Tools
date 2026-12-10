@@ -7,7 +7,7 @@ copy elsewhere has to be kept in sync by hand. Paths are relative to `apps/bsod-
 
 | File | Contents | Role |
 |---|---|---|
-| `bugcheck-codes.json` | Bug-check (stop) code -> name and description | Stop-code name lookup, read by `src/scripts/host/parse-dump-header.sh`; non-null `relatedBugCheck` values in `host-signals.json` must resolve in it |
+| `bugcheck-codes.json` | Bug-check (stop) code -> name and description | Stop-code name reference; non-null `relatedBugCheck` values in `host-signals.json` must resolve in it |
 | `crash-control.json` | Desired `CrashControl` registry values, values that must be absent, dump types, page-file location | Desired guest crash-dump policy, checked read-only by `src/scripts/guest/validate-crash-settings.ps1`, which `src/scripts/host/preflight-rhov.sh` runs with it |
 | `event-sources.json` | Crash-relevant Windows event log entries | Reference data only; not read at run time |
 | `host-signals.json` | Host-side kernel-log patterns and Hyper-V enlightenments | Read by `src/scripts/host/collect-host-signals.sh` (host only) |
@@ -22,7 +22,6 @@ did the `golden-image-pre-reboot.ps1` and `golden-image-post-reboot.ps1` scripts
 Bug-check (stop) code -> name + description. `codes` is keyed by the canonical `0x`-prefixed 8-digit hex string;
 each entry has `name` and `description`.
 - Curated subset (test-harness codes + common real-world crashes). Extend as needed.
-- `src/scripts/host/parse-dump-header.sh` resolves stop codes through it (`BSOD_DET__CODES__FILE` overrides the path).
 - Cross-check: every non-null `relatedBugCheck` in `host-signals.json` must be a key here (see
   [Validation](#validation)).
 

@@ -682,16 +682,6 @@ EOF
   [ "$(grep -ci 'executionpolicy' "${AGENT_LOG}" || true)" -eq 0 ]
 }
 
-@test 'dump parser handles quoted paths and returns semantic failures nonzero' {
-  weird="$BATS_TMPDIR/a' [fixture] --dump.dmp"
-  "$REAL_PYTHON" -c 'import struct,sys; d=bytearray(96); d[:8]=b"PAGEDU64"; struct.pack_into("<I",d,0x38,10); open(sys.argv[1],"wb").write(d)' "$weird"
-  run bash "$hostDir/parse-dump-header.sh" "$weird"
-  [ "$status" -eq 0 ]; [ "$(jq -r .ok <<<"$output")" = true ]
-  "$REAL_PYTHON" -c 'import struct,sys; d=bytearray(96); d[:8]=b"PAGEDU64"; struct.pack_into("<I",d,0x38,57005); open(sys.argv[1],"wb").write(d)' "$weird"
-  run bash "$hostDir/parse-dump-header.sh" "$weird"
-  [ "$status" -ne 0 ]; [ "$(jq -r .ok <<<"$output")" = false ]
-}
-
 @test 'source contracts: bsod-watcher.sh captures evidence to files and hands recovery to the extractor by metadata' {
   typeset watcher="$hostDir/bsod-watcher.sh"
   # No capture streams through stdout: the screenshot and the memory dump download go to files in the run directory.

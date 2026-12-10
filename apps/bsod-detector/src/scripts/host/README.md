@@ -19,7 +19,6 @@ These scripts manage the full BSOD detection and artifact extraction pipeline or
 | `guest-agent.py` | Python CLI for QEMU Guest Agent communication (PowerShell tunnel) |
 | `reliability.py` | Artifact validation, decision logic, summary generation |
 | `collect-host-signals.sh` | Parse host-side KVM/Hyper-V crash correlation signals |
-| `parse-dump-header.sh` | Extract Windows bugcheck code from crash dump headers |
 
 ---
 
@@ -319,29 +318,6 @@ guest-agent.py <cmd>
 
 ---
 
-### `parse-dump-header.sh`
-
-**Purpose**: Extract Windows bugcheck code from a `.dmp` file header.
-
-**Output**:
-```json
-{
-  "ok": true,
-  "totalDumps": 1,
-  "dumps": [{
-    "file": "vm-memory-windows.dmp",
-    "bugCheckCode": "0x00000161",
-    "bugCheckName": "LIVE_SYSTEM_DUMP",
-    "parameters": ["0x0", "0x0", "0x0", "0x0"],
-    "valid": true
-  }]
-}
-```
-
-**Note**: The current extractor does not call this parser or write parse-dump-header.json. Developers may run the parser separately against an independently obtained compatible dump; raw pagefile bytes renamed MEMORY.DMP are not a converted dump.
-
----
-
 ### `reliability.py`
 
 **Purpose**: Artifact validation, evidence integrity, and summary generation.
@@ -600,48 +576,6 @@ guest-agent.py <cmd>
   "splitLockDetected": true|false,
   "hyperv": { "features": [...], "mitigationApplied": true|false },
   "assessment": ["..."],
-  "warnings": ["..."]
-}
-```
-
----
-
-### parse-dump-header.sh
-
-**Purpose**: Extract Windows bugcheck code from crash dump file headers.
-
-#### Helper Functions
-
-| Function | Purpose |
-|----------|---------|
-| `Die()` | Print error and exit with code 2 |
-| `ReadU32Le()` | Read little-endian uint32 at offset via Python binary read |
-| `ReadU64Le()` | Read little-endian uint64 at offset via Python binary read |
-
-#### Processing (lines 101–156)
-
-1. **Verify PAGEDU64 signature** (lines 106–113): Check 8-byte magic header
-2. **Extract header fields** (lines 115–120):
-   - BugCheckCode (uint32 @ offset 0x38)
-   - Parameters 1-4 (uint64 each @ 0x40, 0x48, 0x50, 0x58)
-3. **Resolve to bugcheck name** (lines 122–129): Lookup in bugcheck-codes.json
-4. **Emit JSON result** (lines 152–154):
-   - List of processed dumps with codes, names, parameters
-   - Warnings for missing codes or signature issues
-
-#### Output
-
-```json
-{
-  "ok": true,
-  "totalDumps": 1,
-  "dumps": [{
-    "file": "...",
-    "bugCheckCode": "0x...",
-    "bugCheckName": "...",
-    "parameters": ["0x...", ...],
-    "valid": true
-  }],
   "warnings": ["..."]
 }
 ```

@@ -21,11 +21,6 @@ A catalog of what ships in this tool and why each file is kept.
 | `extract--guest-os--crash-info.sh` | Snapshot-based RHOV recovery using pre-stop metadata and direct durable streams. |
 | `collect-host-signals.sh` | Capture host-side crash-correlation signals (split-lock `#AC`, Hyper-V enlightenments). |
 
-### Analyze
-| File | Description |
-|---|---|
-| `parse-dump-header.sh` | Read bug-check code and parameters from a Windows crash dump header (no debugger). |
-
 ### Access / lifecycle
 | File | Description |
 |---|---|
@@ -47,7 +42,7 @@ A catalog of what ships in this tool and why each file is kept.
 
 | File | Consumed by |
 |---|---|
-| `bugcheck-codes.json` | parse-dump-header.sh |
+| `bugcheck-codes.json` | Stop-code name reference; `relatedBugCheck` values in `host-signals.json` must resolve in it |
 | `crash-control.json` | validate-crash-settings.ps1 (uploaded and run by preflight-rhov.sh) |
 | `event-sources.json` | Reference data only (no active script consumer) |
 | `host-signals.json` | collect-host-signals.sh (host-only) |
