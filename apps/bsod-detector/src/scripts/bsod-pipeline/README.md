@@ -39,8 +39,11 @@ commands; `intentional` mode needs its `exec-crash`, which `bridge--host-guest.p
   `pods/portforward` permission the memory-dump download needs. The watcher and extraction also request memory dumps,
   create and delete VirtualMachineExports, take VNC screenshots, stop the VM and run a `virtctl guestfs` helper Pod;
   preflight does not check those other permissions.
-- **Evidence directory**: `BSOD_DET__EVIDENCE__DIR` (default `/mnt/persistent-bsod-evidence`) must be an existing
-  directory, not a symlink; it does not have to be a mount point. Preflight checks the filesystem that contains it
+- **Evidence directory**: `BSOD_DET__EVIDENCE__DIR` must be an existing directory, not a symlink; it does not have to
+  be a mount point. When it is unset or empty, `watch` mode uses `${HOME}/bsod-evidence` (`HOME` must be absolute),
+  which the runner creates (mode 0700) when nothing is there yet, and `intentional` mode uses
+  `/mnt/persistent-bsod-evidence`, which must exist. A symlink or file at either default is refused, and an explicit
+  directory is never created. Preflight checks the filesystem that contains it
   (`findmnt -T`): not `overlay`, `tmpfs`, `ramfs` or `rootfs`, a network filesystem for evidence kind `network`, and at
   least `BSOD_DET__EVIDENCE__MIN_FREE_GIB` (default 20) GiB free.
 - **Recovery image**: preflight and the watcher always receive a digest-pinned reference. A digest-pinned
@@ -54,7 +57,8 @@ commands; `intentional` mode needs its `exec-crash`, which `bridge--host-guest.p
 Before it creates the run directory or contacts the cluster or guest, the runner checks the mode and crash type, that
 the namespace, VM, snapshot class and memory-dump PVC names are Kubernetes DNS labels, the evidence volume kind and
 storage ID, the timeouts, the digest of an explicit recovery image, that the evidence directory exists and is not a
-symlink, and the confirmation; it then resolves the default recovery image when no explicit one is set.
+symlink (or, for the `watch`-mode default, that nothing is there yet), and the confirmation; it then resolves the
+default recovery image when no explicit one is set, and only after that creates a missing `watch`-mode default.
 
 ## Passive Watch Usage
 
@@ -76,7 +80,9 @@ of those steps ends within 95 seconds (its timeout plus a 5-second kill grace).
 
 Both modes:
 
-- Creates the run directory `<evidence mount>/<runId>/` (mode 0700). The helpers create their own temporary host
+- Creates the run directory `<evidence mount>/<runId>/` (mode 0700), and in `watch` mode with an unset or empty
+  `BSOD_DET__EVIDENCE__DIR` first `${HOME}/bsod-evidence` (mode 0700) when it is missing. The helpers create their own
+  temporary host
   files under `TMPDIR` or `/tmp` and normally remove them.
 - Preflight runs and deletes a temporary recovery-image probe Pod, and creates the memory-dump PVC
   (`BSOD_DET__MEMORY__DUMP_PVC`, default `<vm>-memdump`) and the evidence PVC (`BSOD_DET__EVIDENCE__STORAGE_ID`)
@@ -122,7 +128,7 @@ The helpers write `recovery-metadata.json` (preflight), `watcher-ready`, `watche
 | `must be digest-pinned` | Use `IMAGE[:TAG]@sha256:<64 hex digits>` in `BSOD_DET__RECOVERY__IMAGE`, or unset it to use the current digest of `quay.io/konveyor/oadp-vmfr-access:latest`. |
 | `cannot resolve quay.io/konveyor/oadp-vmfr-access:latest to a digest` or `returned no valid digest` | The default recovery image lookup failed (124: `BSOD_DET__RECOVERY__RESOLVE_TIMEOUT` expired; 127: `skopeo` is missing). Check `skopeo inspect docker://quay.io/konveyor/oadp-vmfr-access:latest`, or set a digest-pinned `BSOD_DET__RECOVERY__IMAGE`. Nothing was created. |
 | `must be Kubernetes DNS labels` or `must be pvc, network or csi` | Fix the snapshot class, memory-dump PVC, evidence volume kind or storage ID override. |
-| `evidence mount must be an existing non-symlink directory` | Create the evidence directory (it need not be a mount point), or point `BSOD_DET__EVIDENCE__DIR` at its real path. |
+| `evidence mount must be an existing non-symlink directory` | Create the evidence directory (it need not be a mount point), or point `BSOD_DET__EVIDENCE__DIR` at its real path. A symlink or other file at the `watch`-mode default `${HOME}/bsod-evidence` is refused, not replaced. |
 | `preflight failed with status N` | The preceding `preflight-rhov: ERROR:` line names the refused check (for example `guest crash settings do not match the golden image` or `reviewed NotMyFault binary is missing`). 124 means `BSOD_DET__PREFLIGHT__TIMEOUT` expired. |
 | `preflight metadata does not name the launcher Pod and domain` | Preflight wrote incomplete `recovery-metadata.json`; inspect it and start a new run. |
 | `guest dump cleanup command failed or timed out` or `could not be proven` | `intentional` mode only: the guest agent did not confirm that old dumps are gone; nothing was injected. |

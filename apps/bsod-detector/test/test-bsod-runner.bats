@@ -561,6 +561,74 @@ AssertNoSideEffects() {
   RefuteCall '^skopeo '
 }
 
+@test 'a watch run without BSOD_DET__EVIDENCE__DIR uses ~/bsod-evidence, created only after every check' {
+  MakeStubTree
+  typeset homeEvidence="$BATS_TMPDIR/bsod-evidence" item=''
+  typeset -a runDirArr=()
+  # A check that fails after the evidence check, or a failed recovery image lookup, leaves the default absent.
+  runEnvArr=(BSOD_DET__EVIDENCE__DIR= BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__TIMEOUT__ARMED=7200)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 1 ]; [[ "$output" == *"BSOD_DET__TIMEOUT__ARMED ('7200') differs from the watcher deadline 60s"* ]]
+  [ ! -e "$homeEvidence" ]; [ ! -s "$callLog" ]
+  runEnvArr=(BSOD_DET__EVIDENCE__DIR= BSOD_DET__ARMED__TIMEOUT=60 SKOPEO_STATUS=1)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 1 ]; [[ "$output" == *"cannot resolve ${recoveryRef} to a digest"* ]]
+  [ ! -e "$homeEvidence" ]
+
+  # Missing: created (mode 0700) just before the run directory, and passed to preflight and the watcher.
+  ResetRun
+  runEnvArr=(BSOD_DET__EVIDENCE__DIR= BSOD_DET__ARMED__TIMEOUT=60)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 0 ]
+  [ -d "$homeEvidence" ]; [ ! -L "$homeEvidence" ]; [ "$(stat -c %a "$homeEvidence")" = 700 ]
+  runDirArr=("$homeEvidence"/*/); [ "${#runDirArr[@]}" -eq 1 ]; [ -d "${runDirArr[0]}" ]
+  grep -qF -- "--evidence-mount $homeEvidence --evidence-volume-kind" <<< "$(grep '^preflight ' "$callLog")"
+  grep -qF -- "--evidence-mount $homeEvidence --evidence-volume-kind" <<< "$(grep '^watcher ' "$callLog")"
+  [ -z "$(find "$evidenceRoot" -mindepth 1 -print -quit)" ]
+
+  # Existing: used as it is.
+  ResetRun
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 0 ]
+  runDirArr=("$homeEvidence"/*/); [ "${#runDirArr[@]}" -eq 2 ]; [ -d "${runDirArr[1]}" ]
+
+  # A symlink at the default, live or dangling, is refused: never followed, replaced or created through.
+  rm -rf "$homeEvidence"; ln -s "$evidenceRoot" "$homeEvidence"
+  ResetRun
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 1 ]; [[ "$output" == *"evidence mount must be an existing non-symlink directory (BSOD_DET__EVIDENCE__DIR): $homeEvidence"* ]]
+  [ -L "$homeEvidence" ]; [ -z "$(find "$evidenceRoot" -mindepth 1 -print -quit)" ]; [ ! -s "$callLog" ]
+  rm "$homeEvidence"; ln -s "$BATS_TMPDIR/nowhere" "$homeEvidence"
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 1 ]; [[ "$output" == *'evidence mount must be an existing non-symlink directory'* ]]
+  [ -L "$homeEvidence" ]; [ ! -e "$BATS_TMPDIR/nowhere" ]; [ ! -s "$callLog" ]
+  # A regular file there is refused and left as it is.
+  rm "$homeEvidence"; echo keep > "$homeEvidence"
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 1 ]; [[ "$output" == *'evidence mount must be an existing non-symlink directory'* ]]
+  [ "$(<"$homeEvidence")" = keep ]; [ ! -s "$callLog" ]
+  rm "$homeEvidence"
+
+  # Only an absolute HOME gives a default; a HOME that does not exist stops the run when the default cannot be created.
+  for item in 'HOME=' 'HOME=relative-home'; do
+    runEnvArr=(BSOD_DET__EVIDENCE__DIR= BSOD_DET__ARMED__TIMEOUT=60 "$item")
+    RunRunner "$stubRunner" --mode watch
+    [ "$status" -eq 1 ]; [[ "$output" == *'watch mode needs an absolute HOME for its default evidence directory'* ]]
+    [ ! -s "$callLog" ]
+  done
+  runEnvArr=(BSOD_DET__EVIDENCE__DIR= BSOD_DET__ARMED__TIMEOUT=60 HOME="$BATS_TMPDIR/no-home")
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 1 ]; [[ "$output" == *"cannot create the default evidence directory $BATS_TMPDIR/no-home/bsod-evidence"* ]]
+  [ ! -e "$BATS_TMPDIR/no-home" ]; RefuteCall '^preflight |^watcher |^oc '
+  ResetRun
+
+  # An explicit BSOD_DET__EVIDENCE__DIR is never created.
+  runEnvArr=(BSOD_DET__EVIDENCE__DIR="$BATS_TMPDIR/missing-override" BSOD_DET__ARMED__TIMEOUT=60)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 1 ]; [[ "$output" == *'evidence mount must be an existing non-symlink directory'* ]]
+  [ ! -e "$BATS_TMPDIR/missing-override" ]; [ ! -e "$homeEvidence" ]; [ ! -s "$callLog" ]
+}
+
 @test 'failures before arming stop the run without starting the watcher' {
   MakeStubTree
   runEnvArr=(BSOD_DET__CONFIRM_TARGET=fixture-vm PREFLIGHT_STATUS=4)

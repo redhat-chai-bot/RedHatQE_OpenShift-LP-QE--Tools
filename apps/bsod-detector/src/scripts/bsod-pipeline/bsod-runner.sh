@@ -23,7 +23,9 @@ Environment:
                                              (Enter: 3600), required otherwise. Intentional mode: default 3600.
                                              Passed to the watcher as BSOD_DET__TIMEOUT__ARMED; a different
                                              BSOD_DET__TIMEOUT__ARMED is refused.
-    BSOD_DET__EVIDENCE__DIR                  Existing evidence mount, not a symlink (default: /mnt/persistent-bsod-evidence).
+    BSOD_DET__EVIDENCE__DIR                  Existing evidence directory, not a symlink. Default: ${HOME}/bsod-evidence in watch
+                                             mode (created, mode 0700, when missing), /mnt/persistent-bsod-evidence in
+                                             intentional mode.
     BSOD_DET__RECOVERY__IMAGE                Recovery image, digest-pinned (IMAGE[:TAG]@sha256:DIGEST) as preflight requires;
                                              used as given. When unset or empty, quay.io/konveyor/oadp-vmfr-access:latest is
                                              resolved once per run with `skopeo inspect` to its current digest, and the
@@ -45,9 +47,9 @@ typeset mode='' crashType='' preflightPid='' watcherPid=''
 typeset -i isIntentional=0 es=0
 typeset vm="${BSOD_DET__VM__NAME:-}" ns="${BSOD_DET__NAMESPACE:-}"
 typeset armedTimeout="${BSOD_DET__ARMED__TIMEOUT:-}"
-typeset evidenceRoot="${BSOD_DET__EVIDENCE__DIR:-/mnt/persistent-bsod-evidence}"
-# Without trailing slashes, the symlink test below checks the link itself rather than its target.
-while [[ "${evidenceRoot}" == ?*/ ]]; do evidenceRoot="${evidenceRoot%/}"; done
+# The default depends on the mode and is set once the mode is known.
+typeset evidenceRoot="${BSOD_DET__EVIDENCE__DIR:-}"
+typeset -i isEvidenceCreatable=0 isEvidenceMissing=0
 typeset evidenceKind="${BSOD_EVIDENCE_VOLUME_KIND:-pvc}"
 typeset evidenceId="${BSOD_DET__EVIDENCE__STORAGE_ID:-shared-bsod-evidence}"
 typeset memoryPvc="${BSOD_DET__MEMORY__DUMP_PVC:-${vm}-memdump}"
@@ -116,6 +118,21 @@ case "${mode}" in
   (*)     Usage "unsupported mode '${mode}' (supported: intentional, watch)";;
 esac
 
+# A watch run defaults to a directory in the operator's home, which it may create (below, just before the run directory);
+# intentional mode keeps its evidence mount. An explicit BSOD_DET__EVIDENCE__DIR is never created.
+if [ -z "${evidenceRoot}" ]; then
+    if ((isIntentional)); then
+        evidenceRoot='/mnt/persistent-bsod-evidence'
+    else
+        # Only an absolute HOME gives a predictable default; an unset, empty or relative one stops the run.
+        [[ "${HOME:-}" == /* ]] ||
+            Die "watch mode needs an absolute HOME for its default evidence directory, or set BSOD_DET__EVIDENCE__DIR (got HOME: '${HOME:-}')"
+        evidenceRoot="${HOME%/}/bsod-evidence"; isEvidenceCreatable=1
+    fi
+fi
+# Without trailing slashes, the symlink test below checks the link itself rather than its target.
+while [[ "${evidenceRoot}" == ?*/ ]]; do evidenceRoot="${evidenceRoot%/}"; done
+
 # Everything below up to `mkdir` fails closed before any file, cluster or guest change.
 [[ "${vm}" =~ ${dnsLabelRe} && "${ns}" =~ ${dnsLabelRe} ]] ||
     Die "BSOD_DET__VM__NAME and BSOD_DET__NAMESPACE must identify the disposable RHOV test VM as Kubernetes DNS labels (got: '${ns}/${vm}')"
@@ -128,8 +145,13 @@ esac
     Die "BSOD_DET__SNAPSHOT__CLASS and BSOD_DET__MEMORY__DUMP_PVC must be Kubernetes DNS labels (got: '${snapClass}', '${memoryPvc}')"
 [[ "${evidenceKind}" =~ ^(pvc|network|csi)$ && "${evidenceId}" =~ ${evidenceIdRe} ]] ||
     Die "BSOD_EVIDENCE_VOLUME_KIND must be pvc, network or csi and BSOD_DET__EVIDENCE__STORAGE_ID a stable storage ID (got: '${evidenceKind}', '${evidenceId}')"
-[[ -d "${evidenceRoot}" && ! -L "${evidenceRoot}" ]] ||
-    Die "evidence mount must be an existing non-symlink directory (BSOD_DET__EVIDENCE__DIR): ${evidenceRoot}"
+# Only the watch-mode default may be absent (nothing at all there, not even a dangling symlink).
+if ((isEvidenceCreatable)) && [[ ! -e "${evidenceRoot}" && ! -L "${evidenceRoot}" ]]; then
+    isEvidenceMissing=1
+else
+    [[ -d "${evidenceRoot}" && ! -L "${evidenceRoot}" ]] ||
+        Die "evidence mount must be an existing non-symlink directory (BSOD_DET__EVIDENCE__DIR): ${evidenceRoot}"
+fi
 if ((isIntentional)); then
     # The target location is not authorization: the operator must name the VM again.
     [ "${BSOD_DET__CONFIRM_TARGET:-}" = "${vm}" ] ||
@@ -172,6 +194,11 @@ if ((isIntentional)); then
     # `--require-trigger` makes preflight also require NotMyFault on the guest.
     preflightArgArr+=(--require-trigger)
     watchArgArr+=(--intentional)
+fi
+# The missing watch-mode default is created only now, after every check above: one level, mode 0700 (umask 077), and
+# never through an existing path, so a symlink or file placed there in the meantime stops the run.
+if ((isEvidenceMissing)); then
+    mkdir -- "${evidenceRoot}" || Die "cannot create the default evidence directory ${evidenceRoot}"
 fi
 mkdir "${outDir}" || Die "cannot create unique run directory ${outDir}"
 
