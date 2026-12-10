@@ -32,7 +32,8 @@ Changes from that source:
   `ocs-storagecluster-rbdplugin-snapclass`); see
   [`../scripts/bsod-pipeline/README.md`](../scripts/bsod-pipeline/README.md).
 - A Windows golden image in an S3 bucket, prepared with `configure--OS.ps1` (see [Golden image](#golden-image)).
-- A Secret with read access to that bucket, created by you in the namespace (see [S3 credentials](#s3-credentials)).
+- Least-privilege, read-only credentials for that image, provisioned by your organization and kept in a Secret in the
+  same namespace (see [S3 credentials](#s3-credentials)).
 - `oc`, `virtctl` and `envsubst` (gettext) on the host.
 
 ## Golden image
@@ -47,15 +48,22 @@ cluster; check that the image boots with UEFI Secure Boot before relying on thes
 
 ## S3 credentials
 
-Create the Secret named by `S3_SECRET_REF` yourself, from your organization's secret store, and never commit it. CDI
-reads the keys `accessKeyId` and `secretKey`. For example, with each value in a file only you can read:
+Each organization provisions its own least-privilege, read-only credentials, scoped to the S3 image it needs (the object
+or its prefix), through its approved secret-management process. Keep them outside this repository, in a Kubernetes
+Secret in the namespace of the source DataVolume (`${NAMESPACE}`, where `source-dv.yaml` is created). CDI reads the
+keys `accessKeyId` and `secretKey`.
+
+The templates reference only the Secret's name: `S3_SECRET_REF` fills `spec.source.s3.secretRef` in `source-dv.yaml`.
+Never put credential values in this repository, in `S3_IMAGE_URL` (only the image's object URL) or any other URL, or in
+guest cloud-init or user data (these templates attach none).
+
+Prefer letting your secret-management tooling create the Secret. To create it by hand, read each value from a file only
+you can read, never type it on the command line, and delete the files afterwards:
 
 ```bash
 oc create secret generic "${S3_SECRET_REF}" -n "${NAMESPACE}" \
   --from-file=accessKeyId=<path-to-access-key-id-file> --from-file=secretKey=<path-to-secret-key-file>
 ```
-
-`S3_IMAGE_URL` is the object URL of the image and must not contain credentials.
 
 ## Variables
 
