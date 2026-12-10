@@ -194,9 +194,8 @@ class ReliabilityTests(unittest.TestCase):
             (out / 'vm-memory.elf').write_bytes(ElfBytes())
             (out / 'System.evtx').write_bytes(EvtxBytes())
             (out / 'recovery.log').write_text('fixture\n', encoding='utf-8')
-            (out / 'parse-dump-header.json').write_text('{"ok":true}\n', encoding='utf-8')
             (out / 'events.json').write_text('{"ok":true}\n', encoding='utf-8')
-            artifactNames = ('MEMORY.DMP', 'vm-memory.elf', 'System.evtx', 'parse-dump-header.json', 'events.json')
+            artifactNames = ('MEMORY.DMP', 'vm-memory.elf', 'System.evtx', 'events.json')
 
             def WriteManifest():
                 rows = [f'{hashlib.sha256((out / name).read_bytes()).hexdigest()}  {name}\n' for name in artifactNames]
@@ -220,8 +219,7 @@ class ReliabilityTests(unittest.TestCase):
             )
             self.assertNotEqual(tampered.returncode, 0)
             self.assertIn('manifest-hash-mismatch', tampered.stdout)
-            (out / 'events.json').write_text('{"ok":true}\n', encoding='utf-8')
-            (out / 'parse-dump-header.json').write_text('{"ok":false}\n', encoding='utf-8')
+            (out / 'events.json').write_text('{"ok":false}\n', encoding='utf-8')
             WriteManifest()
             failed = RunHelper(
                 'write-summary', '--out', str(out), '--stage-errors', str(errors),
@@ -230,7 +228,7 @@ class ReliabilityTests(unittest.TestCase):
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn('stage-result-reports-failure', failed.stdout)
 
-    def test_summary_requires_named_parser_results_not_arbitrary_json(self):
+    def test_summary_requires_named_stage_results_not_arbitrary_json(self):
         with tempfile.TemporaryDirectory() as temporary:
             out = Path(temporary)
             (out / 'MEMORY.DMP').write_bytes(Pagedu64Bytes())
@@ -246,8 +244,9 @@ class ReliabilityTests(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0)
             body = json.loads(result.stdout)
-            self.assertIn('json:events.json', body['missingRequiredArtifactTypes'])
-            self.assertIn('json:parse-dump-header.json', body['missingRequiredArtifactTypes'])
+            # Only events.json is a required stage result; the obsolete dump-header result is not.
+            self.assertEqual(['json:events.json'], [item for item in body['missingRequiredArtifactTypes']
+                                                     if item.startswith('json:')])
 
     def test_disk_target_maps_to_exact_vmi_pvc(self):
         vmi = {

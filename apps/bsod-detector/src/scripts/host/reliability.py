@@ -369,7 +369,9 @@ REQUIRED_TYPES = {
     'fixture': {'screenshot', 'memory', 'evtx', 'log'},
 }
 
-SEMANTIC_RESULTS = {'parse-dump-header.json', 'events.json'}
+# Stage results whose `ok` must be true. Any other JSON file, such as a result an older run left behind, is inventoried
+#   and checksummed like any other JSON artifact but is neither required nor interpreted.
+SEMANTIC_RESULTS = {'events.json'}
 REQUIRED_RESULT_FILES = {
     'natural-rhov': SEMANTIC_RESULTS,
     'intentional-rhov': set(),

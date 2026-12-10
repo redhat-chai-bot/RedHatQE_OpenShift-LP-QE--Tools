@@ -525,7 +525,7 @@ guest-agent.py <cmd>
 | `intentional-rhov` | screenshot, memory, log, json |
 | `rhov-snapshot-recovery` | memory, evtx, json, checksums |
 
-`natural-rhov` and `rhov-snapshot-recovery` also require valid `parse-dump-header.json` and `events.json` results;
+`natural-rhov` and `rhov-snapshot-recovery` also require a valid `events.json` result (its `ok` field must be `true`);
 `intentional-rhov` requires no result file. Screenshots must be PNG; dumps are checked as PAGEDU64 only.
 
 #### Commands

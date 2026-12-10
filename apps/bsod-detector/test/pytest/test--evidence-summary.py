@@ -15,14 +15,16 @@ INTENTIONAL_ARTIFACTS = {
     'log': ('watcher.log', 'watcher armed\n'),
     'json': ('recovery-metadata.json', '{"runId": "fixture-run-001"}'),
 }
-# rhov-snapshot-recovery as pull request #2 left it: memory, evtx, json and checksums are required (no log, no
-#   screenshot), plus passing parse-dump-header.json and events.json results.
+# rhov-snapshot-recovery: memory, evtx, json and checksums are required (no log or screenshot, as pull request #2
+#   left it), plus a passing events.json result, the only stage result still required.
 SNAPSHOT_ARTIFACTS = {
     'memory': INTENTIONAL_ARTIFACTS['memory'],
     'evtx': ('System.evtx', EvtxBytes()),
     'json': INTENTIONAL_ARTIFACTS['json'],
 }
-SNAPSHOT_RESULTS = ('parse-dump-header.json', 'events.json')
+SNAPSHOT_RESULTS = ('events.json',)
+# The obsolete dump-header result: no longer part of the summary contract, so neither required nor interpreted.
+OBSOLETE_RESULT = 'parse-dump-header.json'
 
 
 # The stage error file, inside the run directory; its name classifies as a log, so the summary must skip it explicitly.
@@ -72,16 +74,22 @@ def test_WriteSummary_ListsEachMissingRequiredKind(fxtRunReliability, fxtArtifac
     assert (status, summary['ok'], summary['missingRequiredArtifactTypes']) == (1, False, [missingKind])
 
 
+def WriteNaturalEvidence(artifacts, events: str | None) -> None:
+    '''Write the natural-rhov evidence (intentional kinds plus EVTX) and `events` as events.json unless it is None.'''
+    for (name, data) in INTENTIONAL_ARTIFACTS.values():
+        artifacts.Write(name, data)
+    artifacts.Write('System.evtx', EvtxBytes())
+    if events is not None:
+        artifacts.Write('events.json', events)
+
+
 @pytest.mark.parametrize('case', [
-    'complete', 'failed-result', 'hash-mismatch', 'not-in-manifest', 'orphan-entry', 'missing-results',
+    'complete', 'failed-result', 'malformed-result', 'hash-mismatch', 'not-in-manifest', 'orphan-entry',
+    'missing-results',
 ])
 def test_WriteSummary_NaturalModeChecksResultsAndManifest(fxtReliability, fxtRunReliability, fxtArtifacts, case):
-    for (name, data) in INTENTIONAL_ARTIFACTS.values():
-        fxtArtifacts.Write(name, data)
-    fxtArtifacts.Write('System.evtx', EvtxBytes())
-    if case != 'missing-results':
-        fxtArtifacts.Write('parse-dump-header.json', '{"ok": true}')
-        fxtArtifacts.Write('events.json', '{"ok": false}' if case == 'failed-result' else '{"ok": true}')
+    events = {'failed-result': '{"ok": false}', 'malformed-result': 'not json', 'missing-results': None}
+    WriteNaturalEvidence(fxtArtifacts, events.get(case, '{"ok": true}'))
     extraEntries = [f'{"0" * 64}  gone.json'] if case == 'orphan-entry' else []
     WriteManifest(fxtReliability, fxtArtifacts, extraEntries)
     if case == 'hash-mismatch':
@@ -93,14 +101,18 @@ def test_WriteSummary_NaturalModeChecksResultsAndManifest(fxtReliability, fxtRun
     expected = {
         'complete': (True, {}, [], []),
         'failed-result': (False, {'events.json': 'stage-result-reports-failure'}, [], []),
+        # Malformed JSON fails structural validation, so the stage-result check is not reached.
+        'malformed-result': (False, {'events.json': None}, [], []),
         # The only screenshot is now invalid, so the required kind is missing as well.
         'hash-mismatch': (False, {'bsod-screenshot.png': 'manifest-hash-mismatch'}, [], ['screenshot']),
         'not-in-manifest': (False, {'late.json': 'manifest-entry-missing'}, [], []),
         'orphan-entry': (False, {}, [{'stage': 'checksum', 'error': 'manifest entry without file: gone.json'}], []),
-        'missing-results': (False, {}, [], ['json:events.json', 'json:parse-dump-header.json']),
+        'missing-results': (False, {}, [], ['json:events.json']),
     }[case]
     assert (summary['ok'], invalid, summary['stageErrors'], summary['missingRequiredArtifactTypes']) == expected
     assert status == (0 if expected[0] else 1)
+    if case == 'malformed-result':
+        assert [record['format'] for record in summary['invalidArtifacts']] == ['invalid-json']
 
 
 def test_WriteSummary_RecordsStageErrorsAndUnreadableLines(fxtReliability, fxtRunReliability, fxtArtifacts):
@@ -178,13 +190,43 @@ def test_WriteSummary_SnapshotRecoveryNeedsNoLogOrScreenshot(fxtReliability, fxt
     pytest.param(('memory',), ['memory'], id='memory'),
     pytest.param(('evtx',), ['evtx'], id='evtx'),
     pytest.param(('checksums',), ['checksums'], id='checksums'),
-    pytest.param(('parse-dump-header.json',), ['json:parse-dump-header.json'], id='dump-header-result'),
     pytest.param(('events.json',), ['json:events.json'], id='events-result'),
-    # Without any JSON file the kind itself is missing too, not only the two result files.
-    pytest.param(('json', *SNAPSHOT_RESULTS), ['json', 'json:events.json', 'json:parse-dump-header.json'], id='all-json'),
+    # Without any JSON file the kind itself is missing too, not only the events.json result.
+    pytest.param(('json', *SNAPSHOT_RESULTS), ['json', 'json:events.json'], id='all-json'),
 ])
 def test_WriteSummary_SnapshotRecoveryListsEachMissingRequirement(fxtReliability, fxtRunReliability, fxtArtifacts,
                                                                   omit, missing):
     WriteSnapshotEvidence(fxtReliability, fxtArtifacts, omit)
     (status, summary) = Summarize(fxtRunReliability, fxtArtifacts.root, 'rhov-snapshot-recovery')
     assert (status, summary['ok'], summary['missingRequiredArtifactTypes']) == (1, False, missing)
+
+
+@pytest.mark.parametrize('obsolete', [
+    pytest.param(None, id='absent'),
+    pytest.param('{"ok": false}', id='stale-reporting-failure'),
+])
+@pytest.mark.parametrize('mode', ['natural-rhov', 'rhov-snapshot-recovery', 'intentional-rhov'])
+def test_WriteSummary_NeitherRequiresNorInterpretsTheObsoleteDumpHeaderResult(fxtReliability, fxtRunReliability,
+                                                                              fxtArtifacts, mode, obsolete):
+    # Written before any checksum manifest, so a stale copy is covered by it like any other artifact.
+    if obsolete is not None:
+        fxtArtifacts.Write(OBSOLETE_RESULT, obsolete)
+    if mode == 'natural-rhov':
+        WriteNaturalEvidence(fxtArtifacts, '{"ok": true}')
+        WriteManifest(fxtReliability, fxtArtifacts)
+    elif mode == 'rhov-snapshot-recovery':
+        WriteSnapshotEvidence(fxtReliability, fxtArtifacts)
+    else:
+        # intentional-rhov needs no stage result and no manifest; a stale copy used to fail it as well.
+        for (name, data) in INTENTIONAL_ARTIFACTS.values():
+            fxtArtifacts.Write(name, data)
+    (status, summary) = Summarize(fxtRunReliability, fxtArtifacts.root, mode)
+    assert (status, summary['ok'], summary['missingRequiredArtifactTypes'], summary['invalidArtifacts']) == \
+        (0, True, [], [])
+    records = {record['path']: record for record in summary['artifacts']}
+    if obsolete is None:
+        assert OBSOLETE_RESULT not in records
+    else:
+        # Inventoried and checksummed as an ordinary JSON artifact; its `ok: false` is not read as a stage failure.
+        assert (records[OBSOLETE_RESULT]['type'], records[OBSOLETE_RESULT]['valid']) == ('json', True)
+        assert 'error' not in records[OBSOLETE_RESULT]
