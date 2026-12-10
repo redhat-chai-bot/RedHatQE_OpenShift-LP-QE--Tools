@@ -56,7 +56,8 @@ typeset memoryPvc="${BSOD_DET__MEMORY__DUMP_PVC:-${vm}-memdump}"
 typeset snapClass="${BSOD_DET__SNAPSHOT__CLASS:-ocs-storagecluster-rbdplugin-snapclass}"
 # The trusted recovery image repository's tag that is resolved to a digest below when BSOD_DET__RECOVERY__IMAGE is unset.
 typeset recoveryRef='quay.io/konveyor/oadp-vmfr-access:latest'
-typeset recoveryImage="${BSOD_DET__RECOVERY__IMAGE:-}"
+# Read from BSOD_DET__RECOVERY__IMAGE once the mode is known; see the trace note below.
+typeset recoveryImage='' recoveryTraced=''
 typeset readyTimeout="${BSOD_DET__READY__TIMEOUT:-300}"
 typeset preflightTimeout="${BSOD_DET__PREFLIGHT__TIMEOUT:-1800}"
 typeset resolveTimeout="${BSOD_DET__RECOVERY__RESOLVE_TIMEOUT:-60}"
@@ -138,9 +139,16 @@ while [[ "${evidenceRoot}" == ?*/ ]]; do evidenceRoot="${evidenceRoot%/}"; done
     Die "BSOD_DET__VM__NAME and BSOD_DET__NAMESPACE must identify the disposable RHOV test VM as Kubernetes DNS labels (got: '${ns}/${vm}')"
 [[ "${readyTimeout}" =~ ${posIntRe} && "${preflightTimeout}" =~ ${posIntRe} && "${resolveTimeout}" =~ ${posIntRe} ]] ||
     Die 'BSOD_DET__READY__TIMEOUT, BSOD_DET__PREFLIGHT__TIMEOUT and BSOD_DET__RECOVERY__RESOLVE_TIMEOUT must be positive integers'
+# Trace note: a watch run keeps the recovery image digest out of the shell trace. The few statements that carry the
+# image run with xtrace off, and digest-free `:` lines (recoveryTraced) stand in for them. Error messages, the
+# reference preflight and the watcher receive and the recorded metadata keep the full digest; intentional mode traces
+# these statements as before.
+((isIntentional)) || set +x
+recoveryImage="${BSOD_DET__RECOVERY__IMAGE:-}"
 # An explicit image is used as given, without a lookup, so it must already be pinned.
 [ -z "${recoveryImage}" ] || [[ "${recoveryImage}" =~ @sha256:[0-9a-fA-F]{64}$ ]] ||
     Die "BSOD_DET__RECOVERY__IMAGE must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>) or unset (got: '${recoveryImage}')"
+((isIntentional)) || set -x
 [[ "${snapClass}" =~ ${dnsLabelRe} && "${memoryPvc}" =~ ${dnsLabelRe} ]] ||
     Die "BSOD_DET__SNAPSHOT__CLASS and BSOD_DET__MEMORY__DUMP_PVC must be Kubernetes DNS labels (got: '${snapClass}', '${memoryPvc}')"
 [[ "${evidenceKind}" =~ ^(pvc|network|csi)$ && "${evidenceId}" =~ ${evidenceIdRe} ]] ||
@@ -172,24 +180,31 @@ armedTimeout="${armedTimeout:-3600}"
 # Without an explicit image, the trusted repository's :latest tag is resolved once, here, and that exact pinned reference
 # goes to preflight and the watcher. A failed, timed-out or malformed lookup stops the run; there is no fallback to the
 # unpinned tag. skopeo uses its own registry configuration and certificate verification.
+((isIntentional)) || set +x
 if [ -z "${recoveryImage}" ]; then
     typeset recoveryDigest='' pinHint='or set BSOD_DET__RECOVERY__IMAGE to a digest-pinned image'
-    recoveryDigest="$(RunTimed "${resolveTimeout}" skopeo inspect --no-tags --format '{{.Digest}}' "docker://${recoveryRef}")" ||
+    # The lookup command is traced inside its subshell; its result, the digest, is not.
+    recoveryDigest="$(set -x
+        RunTimed "${resolveTimeout}" skopeo inspect --no-tags --format '{{.Digest}}' "docker://${recoveryRef}")" ||
         Die "cannot resolve ${recoveryRef} to a digest (status $?; 124: BSOD_DET__RECOVERY__RESOLVE_TIMEOUT expired); ${pinHint}"
     [[ "${recoveryDigest}" =~ ^sha256:[0-9a-f]{64}$ ]] ||
         Die "resolving ${recoveryRef} returned no valid digest (got: '${recoveryDigest}'); ${pinHint}"
     recoveryImage="${recoveryRef}@${recoveryDigest}"
 fi
+((isIntentional)) || set -x
+((isIntentional)) || recoveryTraced="${recoveryImage%%@sha256:*}@sha256:<not traced>"
 
 typeset runId=''; runId="$(date -u +%Y%m%dT%H%M%SZ)-${mode}-$$-${RANDOM}"
 typeset outDir="${evidenceRoot}/${runId}"
 typeset metadataFile="${outDir}/recovery-metadata.json" readyFile="${outDir}/watcher-ready"
+((isIntentional)) || set +x
 typeset -a commonArgArr=(
     --ns "${ns}" --vm "${vm}" --out "${outDir}" --metadata "${metadataFile}" --run-id "${runId}"
     --evidence-mount "${evidenceRoot}" --evidence-volume-kind "${evidenceKind}" --evidence-storage-id "${evidenceId}"
     --snap-class "${snapClass}" --recovery-image "${recoveryImage}" --memory-dump-pvc "${memoryPvc}"
 )
 typeset -a preflightArgArr=("${commonArgArr[@]}") watchArgArr=("${commonArgArr[@]}" --ready-file "${readyFile}")
+((isIntentional)) || set -x
 if ((isIntentional)); then
     # `--require-trigger` makes preflight also require NotMyFault on the guest.
     preflightArgArr+=(--require-trigger)
@@ -204,7 +219,13 @@ mkdir "${outDir}" || Die "cannot create unique run directory ${outDir}"
 
 # `timeout` runs preflight in its own process group, so a foreground run would hold INT/TERM until preflight ends.
 # In the background, a trapped signal interrupts `wait` at once and Cleanup stops preflight through `timeout`.
+((isIntentional)) || {
+    : "${timeoutArr[@]}" "${preflightTimeout}" "${hostDir}/preflight-rhov.sh" \
+        "${preflightArgArr[@]/#*@sha256:*/"${recoveryTraced}"}"
+    set +x
+}
 "${timeoutArr[@]}" "${preflightTimeout}" "${hostDir}/preflight-rhov.sh" "${preflightArgArr[@]}" &
+((isIntentional)) || set -x
 preflightPid=$!
 wait "${preflightPid}" || es=$?
 preflightPid=''
@@ -246,7 +267,13 @@ fi
 
 # The watcher reads BSOD_DET__TIMEOUT__ARMED before the legacy BSOD_DET__ARMED__TIMEOUT, so the validated deadline goes
 # under that name.
+((isIntentional)) || {
+    : BSOD_DET__TIMEOUT__ARMED="${armedTimeout}" bash "${hostDir}/bsod-watcher.sh" \
+        "${watchArgArr[@]/#*@sha256:*/"${recoveryTraced}"}"
+    set +x
+}
 BSOD_DET__TIMEOUT__ARMED="${armedTimeout}" bash "${hostDir}/bsod-watcher.sh" "${watchArgArr[@]}" &
+((isIntentional)) || set -x
 watcherPid=$!
 
 # Poll with `read` (no subshell per check) until the watcher publishes this run's ID.

@@ -52,7 +52,10 @@ commands; `intentional` mode needs its `exec-crash`, which `bridge--host-guest.p
   `skopeo inspect` (bounded by `BSOD_DET__RECOVERY__RESOLVE_TIMEOUT`, default 60 seconds) and passes
   `quay.io/konveyor/oadp-vmfr-access:latest@<digest>` to both. A failed or timed-out lookup, or an answer that is not
   a `sha256:` digest, stops the run before the run directory is created; the unpinned tag is never used. skopeo uses
-  its usual registry configuration and certificate verification; the runner adds no credentials.
+  its usual registry configuration and certificate verification; the runner adds no credentials. In `watch` mode the
+  runner keeps the digest out of its own shell trace, which shows `<image>@sha256:<not traced>` instead; error
+  messages, the reference preflight and the watcher receive, and `recovery-metadata.json` keep the full digest, and
+  preflight and the watcher still trace it. `intentional` mode traces it as before.
 
 Before it creates the run directory or contacts the cluster or guest, the runner checks the mode and crash type, that
 the namespace, VM, snapshot class and memory-dump PVC names are Kubernetes DNS labels, the evidence volume kind and

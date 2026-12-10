@@ -550,6 +550,12 @@ AssertNoSideEffects() {
   [ "$(grep -c '^skopeo ' "$callLog")" -eq 1 ]; grep -qxF "$resolveCall" "$callLog"
   grep -qF -- "--recovery-image $defaultImage --memory-dump-pvc" <<< "$(grep '^preflight ' "$callLog")"
   grep -qF -- "--recovery-image $defaultImage --memory-dump-pvc" <<< "$(grep '^watcher ' "$callLog")"
+  # The runner's trace of a watch run shows the resolved reference without its digest (resolution, preflight and watcher
+  #   lines), while the helpers above receive the full reference.
+  [[ "$output" != *"${mockDigest#sha256:}"* ]]
+  [ "$(grep -cF "${recoveryRef}@sha256:<not traced>" <<< "$output")" -ge 3 ]
+  # The lookup command itself is still traced.
+  grep -qF "skopeo inspect --no-tags --format '{{.Digest}}' docker://${recoveryRef}" <<< "$output"
 
   ResetRun
   typeset image=''; image="registry.test/recovery:v1@sha256:$(printf 'f%.0s' {1..64})"
@@ -559,6 +565,8 @@ AssertNoSideEffects() {
   grep -qF -- "--recovery-image $image --memory-dump-pvc" <<< "$(grep '^preflight ' "$callLog")"
   grep -qF -- "--recovery-image $image --memory-dump-pvc" <<< "$(grep '^watcher ' "$callLog")"
   RefuteCall '^skopeo '
+  [[ "$output" != *"${image#*@sha256:}"* ]]
+  [ "$(grep -cF 'registry.test/recovery:v1@sha256:<not traced>' <<< "$output")" -ge 3 ]
 }
 
 @test 'a watch run without BSOD_DET__EVIDENCE__DIR uses ~/bsod-evidence, created only after every check' {
