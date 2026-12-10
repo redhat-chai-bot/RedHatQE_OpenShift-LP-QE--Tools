@@ -1,0 +1,710 @@
+#!/usr/bin/env bats
+# Offline tests for src/scripts/bsod-pipeline/bsod-runner.sh. Every cluster, guest, virtctl and registry (skopeo)
+# command is a local mock, runs use a cleared environment (no in-cluster or kubeconfig credentials) and stdin is not a
+# terminal unless a test drives a pseudo-terminal. No VM is crashed and no cluster or guest is contacted.
+# test/run-tests.sh lists its Bats files explicitly and does not include this one; run it directly:
+#   bats apps/bsod-detector/test/test-bsod-runner.bats
+
+load test-helper
+
+setup() {
+  setup_temp
+  runner="$REPO_ROOT/src/scripts/bsod-pipeline/bsod-runner.sh"
+  fixtures="$REPO_ROOT/test/fixtures"
+  REAL_PYTHON="$(command -v python3)"
+  mockBin="$BATS_TMPDIR/mockbin"
+  callLog="$BATS_TMPDIR/calls.log"
+  evidenceRoot="$BATS_TMPDIR/evidence"
+  runStdin=/dev/null
+  # The synthetic digest the skopeo mock reports for the recovery image, and the reference the runner builds from it.
+  recoveryRef='quay.io/konveyor/oadp-vmfr-access:latest'
+  mockDigest="sha256:$(printf 'c%.0s' {1..64})"
+  defaultImage="${recoveryRef}@${mockDigest}"
+  resolveCall="skopeo inspect --no-tags --format {{.Digest}} docker://${recoveryRef}"
+  mkdir -p "$mockBin" "$evidenceRoot"
+  : > "$callLog"
+  runEnvArr=()
+  MakeMocks
+}
+
+teardown() { teardown_temp; }
+
+# External commands used by the runner and the base helpers. Unexpected calls fail loudly.
+MakeMocks() {
+  cat > "$mockBin/oc" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == --request-timeout=* ]]; then shift; else printf 'oc-no-request-timeout %s\n' "$*" >> "$CALL_LOG"; fi
+printf 'oc %s\n' "$*" >> "$CALL_LOG"
+[[ "${1:-}" == -n ]] && shift 2
+case "$1 ${2:-}" in
+  'get vm') cat "$FIXTURE_DIR/vm-manual.json" ;;
+  'get vm/'*) [[ -z "${VM_STATUS_EXIT:-}" ]] || exit "$VM_STATUS_EXIT"; printf '%s' "${VM_STATUS:-Stopped}" ;;
+  'get vmi'|'get vmi/'*) [[ -z "${VMI_HANG:-}" ]] || exec sleep 60; cat "$FIXTURE_DIR/vmi-running.json" ;;
+  'get pod')
+    if [[ "$*" == *'kubevirt.io/vm='* ]]; then cat "$FIXTURE_DIR/pods-running.json"; else printf '%s' "${PROBE_PHASE:-Succeeded}"; fi ;;
+  'get pvc')
+    case "$3" in
+      fixture-memory) cat "$FIXTURE_DIR/pvc-memory-dump.json" ;;
+      fixture-evidence-pvc) cat "$FIXTURE_DIR/pvc-evidence.json" ;;
+      *) cat "$FIXTURE_DIR/pvc-rootdisk.json" ;;
+    esac ;;
+  'get storageclass') cat "$FIXTURE_DIR/storageclass.json" ;;
+  'get volumesnapshotclass') cat "$FIXTURE_DIR/volumesnapshotclass.json" ;;
+  'get events') exec sleep 30 ;;
+  'auth can-i') echo yes ;;
+  'api-resources '*) echo volumesnapshots.snapshot.storage.k8s.io ;;
+  'apply -f') cat > /dev/null ;;
+  'delete pod') exit 0 ;;
+  'exec '*)
+    if [[ "$*" == *'bash -o pipefail -xc'* ]]; then
+      # The inline script reads the domain as $1, after an empty $0 placeholder.
+      printf 'oc-patch-tail %q %q\n' "${@: -2:1}" "${@: -1}" >> "$CALL_LOG"
+      exit "${PATCH_STATUS:-0}"
+    fi
+    if [[ "$*" == *'virsh dumpxml'* ]]; then
+      [[ -z "${DUMPXML_STATUS:-}" ]] || { echo partial; exit "$DUMPXML_STATUS"; }
+      cat "$FIXTURE_DIR/domain-rootdisk.fixture"; exit 0
+    fi
+    echo "unexpected oc: $*" >&2; exit 92 ;;
+  *) echo "unexpected oc: $*" >&2; exit 92 ;;
+esac
+EOF
+  cat > "$mockBin/virtctl" <<'EOF'
+#!/usr/bin/env bash
+printf 'virtctl %s\n' "$*" >> "$CALL_LOG"
+[[ "$*" == 'memory-dump get --help' || "$*" == 'memory-dump download --help' ]] && exit 0
+echo "unexpected virtctl: $*" >&2; exit 93
+EOF
+  # Guest-agent stand-in for the base preflight-rhov.sh and watch-crash.sh (BSOD_DET__GUEST_AGENT__BIN); the runner
+  # itself sends no guest command. Anything other than their read-only calls is recorded and refused.
+  cat > "$mockBin/guest-agent" <<'EOF'
+#!/usr/bin/env bash
+printf 'guest-agent %s\n' "$*" >> "$CALL_LOG"
+case "$1" in
+  ping) echo '{}' ;;
+  psfile) echo '{"ok":true,"matchesRecommended":true,"current":{"AutoReboot":0},"pageFile":{"adequate":true},"rebootRequired":false}' ;;
+  exec)
+    if [[ "$*" == *notMyFault=* ]]; then
+      printf '{"windows":true,"dumpParent":true,"minidumpParent":true,"notMyFault":%s}\n' "${GUEST_NMF:-true}"
+    elif [[ "$*" == *Get-ChildItem* && "$*" != *Remove-Item* ]]; then echo '[]'
+    else printf 'unexpected guest-agent %s\n' "$*" >> "$CALL_LOG"; echo "unexpected guest-agent exec: $*" >&2; exit 91
+    fi ;;
+  *) printf 'unexpected guest-agent %s\n' "$*" >> "$CALL_LOG"; echo "unexpected guest-agent: $*" >&2; exit 91 ;;
+esac
+EOF
+  # Registry lookup: records the call and prints SKOPEO_OUTPUT (default: the synthetic MOCK_DIGEST); it always shadows
+  # any installed skopeo, so no registry is contacted.
+  cat > "$mockBin/skopeo" <<'EOF'
+#!/usr/bin/env bash
+printf 'skopeo %s\n' "$*" >> "$CALL_LOG"
+[[ -z "${SKOPEO_SLEEP:-}" ]] || exec sleep "$SKOPEO_SLEEP"
+printf '%s\n' "${SKOPEO_OUTPUT-$MOCK_DIGEST}"
+exit "${SKOPEO_STATUS:-0}"
+EOF
+  # Only the Python modules preflight imports are faked; every other python3 call runs the real interpreter.
+  cat > "$mockBin/python3" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == -c && ( "${2:-}" == 'import Evtx.Evtx' || "${2:-}" == 'import volatility3' ) ]]; then exit 0; fi
+exec "$REAL_PYTHON" "$@"
+EOF
+  chmod +x "$mockBin/oc" "$mockBin/virtctl" "$mockBin/guest-agent" "$mockBin/skopeo" "$mockBin/python3"
+}
+
+# Copies the runner into an isolated app tree whose host helpers are recording stubs.
+MakeStubTree() {
+  stubRunner="$BATS_TMPDIR/app/src/scripts/bsod-pipeline/bsod-runner.sh"
+  typeset stubHost="$BATS_TMPDIR/app/src/scripts/host"
+  mkdir -p "${stubRunner%/*}" "$stubHost"
+  cp "$runner" "$stubRunner"
+  cat > "$stubHost/preflight-rhov.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'preflight %s\n' "$*" >> "$CALL_LOG"
+trap 'printf "preflight TERM\n" >> "$CALL_LOG"; exit 143' TERM
+metadata=''; run=''
+while (($#)); do
+  case "$1" in
+    --metadata) metadata="$2"; shift 2 ;;
+    --run-id) run="$2"; shift 2 ;;
+    *) shift 2 ;;
+  esac
+done
+sleep "${PREFLIGHT_SLEEP:-0}"
+status="${PREFLIGHT_STATUS:-0}"
+((status == 0)) || exit "$status"
+if [[ -n "${METADATA_RAW:-}" ]]; then printf '%s\n' "$METADATA_RAW" > "$metadata"; exit 0; fi
+jq -n --arg run "$run" '{runId:$run,launcherPod:"launcher-pod",domain:"fixture-ns_fixture-vm"}' > "$metadata"
+EOF
+  cat > "$stubHost/watch-crash.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'watcher %s\n' "$*" >> "$CALL_LOG"
+printf 'watcher-env armedTimeout=%s\n' "${BSOD_DET__ARMED__TIMEOUT-<unset>}" >> "$CALL_LOG"
+printf 'watcher-target pod=%s domain=%s\n' "${BSOD_DET__POD__NAME-<unset>}" "${BSOD_DET__DOMAIN__NAME-<unset>}" >> "$CALL_LOG"
+sleepPid=''
+trap '[[ -z "$sleepPid" ]] || kill "$sleepPid"; printf "watcher TERM\n" >> "$CALL_LOG"; exit 143' TERM
+function Pause () { sleep "$1" & sleepPid=$!; wait "$sleepPid"; sleepPid=''; }
+out=''; run=''; ready=''
+while (($#)); do
+  case "$1" in
+    --no-restart) shift ;;
+    --out) out="$2"; shift 2 ;;
+    --run-id) run="$2"; shift 2 ;;
+    --ready-file) ready="$2"; shift 2 ;;
+    *) shift 2 ;;
+  esac
+done
+case "${WATCHER_MODE:-crash}" in
+  exit-early) exit 3 ;;
+  exit-zero) exit 0 ;;
+  stale-ready) printf '%s\n' "other-run" > "$ready"; Pause 30; exit 9 ;;
+esac
+printf '%s\n' "$run" > "$ready.tmp"; mv -f "$ready.tmp" "$ready"
+printf 'watcher ready\n' >> "$CALL_LOG"
+if [[ "${WATCHER_MODE:-crash}" == hold ]]; then Pause 30; exit 9; fi
+jq -n --argjson ok "${SUMMARY_OK:-true}" --arg run "${SUMMARY_RUN:-$run}" '{ok:$ok,runId:$run}' > "$out/evidence-summary.json"
+exit "${WATCHER_EXIT:-0}"
+EOF
+  chmod +x "$stubHost/preflight-rhov.sh" "$stubHost/watch-crash.sh"
+}
+
+# SetRunnerEnv: the cleared runner environment (mocks first on PATH, no cluster credentials) plus runEnvArr.
+SetRunnerEnv() {
+  runnerEnvArr=(PATH="$mockBin:$PATH" HOME="$BATS_TMPDIR" TMPDIR="$BATS_TMPDIR" KUBECONFIG="$BATS_TMPDIR/no-kubeconfig"
+    REAL_PYTHON="$REAL_PYTHON" CALL_LOG="$callLog" FIXTURE_DIR="$fixtures" MOCK_DIGEST="$mockDigest"
+    EVIDENCE_ROOT="$evidenceRoot" BSOD_DET__GUEST_AGENT__BIN="$mockBin/guest-agent" BSOD_DET__NAMESPACE=fixture-ns
+    BSOD_DET__VM__NAME=fixture-vm BSOD_DET__EVIDENCE__DIR="$evidenceRoot" "${runEnvArr[@]}")
+}
+
+# RunRunner <runnerPath> [args...]: run with stdin from runStdin (default /dev/null, never a terminal).
+RunRunner() {
+  typeset runnerPath="$1"; shift
+  SetRunnerEnv
+  run env -i "${runnerEnvArr[@]}" bash "$runnerPath" "$@" 0< "$runStdin"
+}
+
+# StartRunner <runnerPath> [args...]: start in the background and set runnerPid. A plain `&` job would ignore SIGINT,
+# so python3 restores the default SIGINT disposition before it executes the runner.
+StartRunner() {
+  SetRunnerEnv
+  "$REAL_PYTHON" -I -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+    env -i "${runnerEnvArr[@]}" bash "$@" 0< /dev/null 1> "$BATS_TMPDIR/runner.out" 2>&1 &
+  runnerPid=$!
+}
+
+# WaitForCall <ERE>: wait up to 20 seconds for a matching call-log line.
+WaitForCall() {
+  for _ in {1..200}; do grep -qE -- "$1" "$callLog" && return 0; sleep 0.1; done
+  grep -E -- "$1" "$callLog"
+}
+
+# RunOnTerminal <answers> <runnerPath> [args...]: run on a pseudo-terminal that receives the typed answers.
+RunOnTerminal() {
+  typeset answers="$1"; shift
+  [ -f "$BATS_TMPDIR/pty-driver.py" ] || cat > "$BATS_TMPDIR/pty-driver.py" <<'EOF'
+import os, pty, select, signal, sys, time
+answers, argv = sys.argv[1].encode(), sys.argv[2:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(argv[0], argv)
+os.write(fd, answers)
+out, deadline = bytearray(), time.monotonic() + 60
+while time.monotonic() < deadline:
+    if select.select([fd], [], [], 1)[0]:
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            break
+        if not data:
+            break
+        out += data
+else:
+    os.kill(pid, signal.SIGKILL)
+sys.stdout.write(out.decode('utf-8', 'replace'))
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+EOF
+  SetRunnerEnv
+  run "$REAL_PYTHON" -I "$BATS_TMPDIR/pty-driver.py" "$answers" env -i "${runnerEnvArr[@]}" bash "$@"
+}
+
+# ResetRun: forget the previous run's directories and calls (keeps any storage identity marker).
+ResetRun() {
+  rm -rf "${evidenceRoot:?}"/*/
+  : > "$callLog"
+}
+
+# RunId: the single run directory the runner created.
+RunId() {
+  typeset -a runDirArr=("$evidenceRoot"/*/)
+  [ "${#runDirArr[@]}" -eq 1 ]
+  [ -d "${runDirArr[0]}" ]
+  basename "${runDirArr[0]}"
+}
+
+LineOf() { grep -nF -- "$1" "$callLog" | head -1 | cut -d: -f1; }
+
+# RefuteCall <ERE>: fails when a call-log line matches, printing it; a bare `! grep` never fails a Bats test.
+RefuteCall() {
+  if grep -E -- "$1" "$callLog" 1>&2; then return 1; fi
+  true
+}
+
+# AssertNoSideEffects: no helper, cluster or guest call and nothing created under the evidence root
+# (the storage identity marker a test writes itself is allowed).
+AssertNoSideEffects() {
+  [ ! -s "$callLog" ]
+  [ -z "$(find "$evidenceRoot" -mindepth 1 ! -name .bsod-storage-identity -print -quit)" ]
+}
+
+@test 'argument validation rejects unknown or ambiguous invocations before any helper or cluster call' {
+  MakeStubTree
+  typeset -a caseArr=(
+    '--mode needs a value::--mode'
+    "unsupported mode 'bogus' (supported: watch)::--mode bogus"
+    "unsupported mode 'intentional' (supported: watch)::--mode intentional"
+    "unsupported mode 'intentional'::--mode intentional 0x01"
+    "unsupported mode 'intentional'::--mode watch --mode intentional"
+    'unexpected argument: 0x01 (this script takes no positional arguments)::0x01'
+    'unexpected argument: 0x01::--mode watch 0x01'
+    'unknown option: --force::--force --mode watch'
+  )
+  typeset item='' message=''
+  typeset -a argArr=()
+  for item in "${caseArr[@]}"; do
+    message="${item%%::*}"
+    read -ra argArr <<< "${item#*::}"
+    RunRunner "$stubRunner" "${argArr[@]}"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"$message"* ]]
+    [[ "$output" == *'Usage:'* ]]
+    AssertNoSideEffects
+  done
+}
+
+@test 'help prints usage and exits zero without side effects' {
+  MakeStubTree
+  RunRunner "$stubRunner" --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'bsod-runner.sh [--mode watch]'* ]]
+  AssertNoSideEffects
+}
+
+@test 'BSOD_DET__CONFIRM_TARGET is refused before any check or call; an empty value counts as unset' {
+  MakeStubTree
+  # Refused even with --mode watch and an otherwise valid environment.
+  runEnvArr=(BSOD_DET__CONFIRM_TARGET=fixture-vm)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'BSOD_DET__CONFIRM_TARGET is not supported by this script; unset it'* ]]
+  AssertNoSideEffects
+  # Refused before the target is even checked.
+  runEnvArr=(BSOD_DET__CONFIRM_TARGET=fixture-vm BSOD_DET__VM__NAME=)
+  RunRunner "$stubRunner"
+  [ "$status" -eq 1 ]; [[ "$output" == *'BSOD_DET__CONFIRM_TARGET is not supported by this script'* ]]
+  AssertNoSideEffects
+  # Set but empty: ignored like any other empty setting, and the run watches as usual. BSOD_DET__GUEST_AGENT__BIN,
+  #   which every run here sets for the helpers, is passed through rather than refused.
+  runEnvArr=(BSOD_DET__CONFIRM_TARGET=)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 0 ]; [[ "$(RunId)" == *-watch-* ]]
+}
+
+@test 'without --mode the runner watches passively and reads nothing from piped input' {
+  MakeStubTree
+  runStdin="$BATS_TMPDIR/answers"
+  printf 'intentional\n0x01\n60\n' > "$runStdin"
+  RunRunner "$stubRunner"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *'Mode ('* ]]
+  [[ "$output" == *'watching passively; nothing is injected.'*'within 3600s (BSOD_DET__ARMED__TIMEOUT).'* ]]
+  [[ "$(RunId)" == *-watch-* ]]
+  grep -qxF 'watcher-env armedTimeout=3600' "$callLog"
+}
+
+@test 'target identity is required before any cluster call' {
+  MakeStubTree
+  typeset target=''
+  for target in BSOD_DET__VM__NAME= BSOD_DET__NAMESPACE=; do
+    runEnvArr=("$target")
+    RunRunner "$stubRunner" --mode watch
+    [ "$status" -eq 1 ]; [[ "$output" == *'BSOD_DET__VM__NAME and BSOD_DET__NAMESPACE must identify'* ]]
+    AssertNoSideEffects
+  done
+}
+
+@test 'timeouts are validated before any cluster call' {
+  MakeStubTree
+  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__READY__TIMEOUT=0)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 1 ]; [[ "$output" == *'must be positive integers'* ]]
+  AssertNoSideEffects
+
+  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__PREFLIGHT__TIMEOUT=abc)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 1 ]; [[ "$output" == *'must be positive integers'* ]]
+  AssertNoSideEffects
+
+  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=1h)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 1 ]; [[ "$output" == *'BSOD_DET__ARMED__TIMEOUT must be a positive integer'* ]]
+  AssertNoSideEffects
+}
+
+@test 'names and evidence settings are validated before the run directory or any call' {
+  MakeStubTree
+  ln -s "$evidenceRoot" "$BATS_TMPDIR/evidence-link"
+  typeset item='' message=''
+  typeset -a caseArr=(
+    "BSOD_DET__VM__NAME=Fixture_VM|as Kubernetes DNS labels (got: 'fixture-ns/Fixture_VM')"
+    'BSOD_DET__NAMESPACE=../fixture-ns|must identify the disposable RHOV test VM as Kubernetes DNS labels'
+    "BSOD_DET__SNAPSHOT__CLASS=Fixture_Class|must be Kubernetes DNS labels (got: 'Fixture_Class', 'fixture-vm-memdump')"
+    'BSOD_DET__MEMORY__DUMP_PVC=memdump/../x|BSOD_DET__SNAPSHOT__CLASS and BSOD_DET__MEMORY__DUMP_PVC must be'
+    "BSOD_EVIDENCE_VOLUME_KIND=bogus|BSOD_EVIDENCE_VOLUME_KIND must be pvc, network or csi"
+    "BSOD_DET__EVIDENCE__STORAGE_ID=-unstable|a stable storage ID (got: 'pvc', '-unstable')"
+    "BSOD_DET__EVIDENCE__DIR=$BATS_TMPDIR/missing|evidence mount must be an existing non-symlink directory"
+    "BSOD_DET__EVIDENCE__DIR=$BATS_TMPDIR/evidence-link|evidence mount must be an existing non-symlink directory"
+    "BSOD_DET__EVIDENCE__DIR=$BATS_TMPDIR/evidence-link//|evidence mount must be an existing non-symlink directory"
+  )
+  for item in "${caseArr[@]}"; do
+    message="${item#*|}"
+    runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 "${item%%|*}")
+    RunRunner "$stubRunner" --mode watch
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"$message"* ]]
+    AssertNoSideEffects
+  done
+  [ ! -e "$BATS_TMPDIR/missing" ]
+}
+
+@test 'a watch run resolves the image once, passes only passive arguments to its helpers and injects nothing' {
+  MakeStubTree
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'watching passively; nothing is injected.'*'evidence verified in'* ]]
+  [[ "$output" == *'VM fixture-ns/fixture-vm left Stopped.'* ]]
+  typeset runId=''; runId="$(RunId)"
+  typeset outDir="$evidenceRoot/$runId"
+  [[ "$runId" == *-watch-* ]]
+  [ "$(stat -c %a "$outDir")" = 700 ]
+  typeset commonArgs="--ns fixture-ns --vm fixture-vm --out $outDir --metadata $outDir/recovery-metadata.json"
+  commonArgs+=" --run-id $runId --evidence-mount $evidenceRoot --evidence-volume-kind pvc"
+  commonArgs+=" --evidence-storage-id shared-bsod-evidence --snap-class ocs-storagecluster-rbdplugin-snapclass"
+  commonArgs+=" --recovery-image $defaultImage --memory-dump-pvc fixture-vm-memdump"
+  # Without an override the recovery image is resolved exactly once, before preflight. Preflight and the watcher both
+  #   receive that one pinned reference and exactly these arguments, nothing more.
+  [ "$(grep -c '^skopeo ' "$callLog")" -eq 1 ]; grep -qxF "$resolveCall" "$callLog"
+  [ "$(LineOf 'skopeo ')" -lt "$(LineOf 'preflight ')" ]
+  grep -qxF "preflight $commonArgs" "$callLog"
+  grep -qxF "watcher $commonArgs --ready-file $outDir/watcher-ready --no-restart" "$callLog"
+  grep -qxF 'watcher-env armedTimeout=3600' "$callLog"
+  # The watcher inherits the launcher Pod and domain preflight recorded.
+  grep -qxF 'watcher-target pod=launcher-pod domain=fixture-ns_fixture-vm' "$callLog"
+  grep -qxF "oc-patch-tail '' fixture-ns_fixture-vm" "$callLog"
+  [ -s "$outDir/pre-bsod-domain.xml" ]; [ -s "$outDir/vmi-spec.json" ]
+  [ "$(LineOf 'preflight ')" -lt "$(LineOf 'bash -o pipefail -xc')" ]
+  [ "$(LineOf 'bash -o pipefail -xc')" -lt "$(LineOf 'watcher ')" ]
+  grep -qxF 'oc -n fixture-ns get vm/fixture-vm -o jsonpath={.status.printableStatus}' "$callLog"
+  # The runner sends no guest command of its own: its only cluster calls are the domain patch, the two pre-crash copies
+  #   and the final VM status.
+  [ "$(grep -c '^oc ' "$callLog")" -eq 4 ]
+  RefuteCall '^guest-agent |^virtctl |^oc .*(delete|patch|start|stop)|^oc-no-request-timeout |require-trigger|--intentional'
+}
+
+@test 'a watch run uses a pinned image override as given and tolerates a failed domain patch' {
+  MakeStubTree
+  typeset image=''; image="registry.test/recovery@sha256:$(printf 'ab%.0s' {1..32})"
+  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=120 PATCH_STATUS=1 BSOD_DET__RECOVERY__IMAGE="$image" BSOD_DET__EVIDENCE__DIR="$evidenceRoot//")
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'watching passively; nothing is injected.'*'within 120s (BSOD_DET__ARMED__TIMEOUT).'* ]]
+  [[ "$output" == *'evidence verified in'*'VM fixture-ns/fixture-vm left Stopped.'* ]]
+  typeset runId=''; runId="$(RunId)"
+  [[ "$runId" == *-watch-* ]]
+  # A pinned override is used as given, without a registry lookup, by preflight and the watcher.
+  grep -qE "^preflight .* --recovery-image $image --memory-dump-pvc fixture-vm-memdump\$" "$callLog"
+  grep -qE "^watcher .* --recovery-image $image --memory-dump-pvc fixture-vm-memdump " "$callLog"
+  grep -q "^watcher .* --ready-file $evidenceRoot/$runId/watcher-ready --no-restart\$" "$callLog"
+  grep -qF -- "--out $evidenceRoot/$runId --metadata $evidenceRoot/$runId/recovery-metadata.json" "$callLog"
+  grep -qF -- "--evidence-mount $evidenceRoot --evidence-volume-kind" "$callLog"
+  [ "$(grep -o -- '--recovery-image' <<< "$(grep '^watcher ' "$callLog")" | wc -l)" -eq 1 ]
+  grep -qxF 'watcher-env armedTimeout=120' "$callLog"
+  grep -qxF "oc-patch-tail '' fixture-ns_fixture-vm" "$callLog"
+  RefuteCall '^guest-agent |^virtctl |^oc-no-request-timeout |^skopeo |require-trigger|--intentional'
+}
+
+@test 'a failed, slow, unavailable or malformed recovery image lookup stops the run before any run directory or cluster call' {
+  MakeStubTree
+  typeset item='' message='' hex=''
+  typeset -i started=0
+  hex="$(printf 'd%.0s' {1..64})"
+  typeset -a caseArr=(
+    "SKOPEO_STATUS=1|cannot resolve ${recoveryRef} to a digest (status 1;"
+    "SKOPEO_STATUS=127|cannot resolve ${recoveryRef} to a digest (status 127;"
+    "SKOPEO_SLEEP=30|cannot resolve ${recoveryRef} to a digest (status 124; 124: BSOD_DET__RECOVERY__RESOLVE_TIMEOUT expired)"
+    "SKOPEO_OUTPUT=|returned no valid digest (got: '')"
+    "SKOPEO_OUTPUT=latest|returned no valid digest (got: 'latest')"
+    "SKOPEO_OUTPUT=sha256:abc|returned no valid digest (got: 'sha256:abc')"
+    "SKOPEO_OUTPUT=sha256:${hex}0|returned no valid digest"
+    "SKOPEO_OUTPUT=sha256:${hex^^}|returned no valid digest"
+    "SKOPEO_OUTPUT=sha256:${hex}"$'\n'"sha256:${hex}|returned no valid digest"
+    "SKOPEO_OUTPUT=${recoveryRef}@sha256:${hex}|returned no valid digest"
+  )
+  for item in "${caseArr[@]}"; do
+    message="${item#*|}"
+    ResetRun
+    runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__RECOVERY__RESOLVE_TIMEOUT=1 "${item%%|*}")
+    started=SECONDS
+    RunRunner "$stubRunner" --mode watch
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"$message"* ]]
+    # The 30-second lookup is cut off by the 1-second bound (plus at most the 5-second kill grace).
+    [ "$((SECONDS - started))" -lt 15 ]
+    # One lookup and nothing else: no preflight, cluster or guest call and no run directory; the unpinned tag is never used.
+    [ "$(wc -l < "$callLog")" -eq 1 ]; grep -qxF "$resolveCall" "$callLog"
+    [ -z "$(find "$evidenceRoot" -mindepth 1 -print -quit)" ]
+  done
+}
+
+@test 'an unpinned or malformed explicit recovery image, or an invalid lookup bound, is refused without a lookup' {
+  MakeStubTree
+  typeset digest='' item=''
+  digest="$(printf 'e%.0s' {1..64})"
+  typeset -a caseArr=(
+    "BSOD_DET__RECOVERY__IMAGE=${recoveryRef}|must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>) or unset (got: '${recoveryRef}')"
+    'BSOD_DET__RECOVERY__IMAGE=registry.test/recovery@sha256:abc|BSOD_DET__RECOVERY__IMAGE must be digest-pinned'
+    "BSOD_DET__RECOVERY__IMAGE=registry.test/recovery@sha256:${digest}-extra|BSOD_DET__RECOVERY__IMAGE must be digest-pinned"
+    'BSOD_DET__RECOVERY__RESOLVE_TIMEOUT=0|BSOD_DET__RECOVERY__RESOLVE_TIMEOUT must be positive integers'
+    'BSOD_DET__RECOVERY__RESOLVE_TIMEOUT=abc|BSOD_DET__RECOVERY__RESOLVE_TIMEOUT must be positive integers'
+  )
+  for item in "${caseArr[@]}"; do
+    runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 "${item%%|*}")
+    RunRunner "$stubRunner" --mode watch
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"${item#*|}"* ]]
+    # Refused before the lookup: no skopeo, helper, cluster or guest call and nothing under the evidence root.
+    AssertNoSideEffects
+  done
+}
+
+@test 'an empty BSOD_DET__RECOVERY__IMAGE resolves the default once; a pinned override with a tag is used as given' {
+  MakeStubTree
+  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__RECOVERY__IMAGE=)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^skopeo ' "$callLog")" -eq 1 ]; grep -qxF "$resolveCall" "$callLog"
+  grep -qF -- "--recovery-image $defaultImage --memory-dump-pvc" <<< "$(grep '^preflight ' "$callLog")"
+  grep -qF -- "--recovery-image $defaultImage --memory-dump-pvc" <<< "$(grep '^watcher ' "$callLog")"
+  # The runner's trace shows the resolved reference without its digest (resolution, preflight and watcher lines), while
+  #   the helpers above receive the full reference.
+  [[ "$output" != *"${mockDigest#sha256:}"* ]]
+  [ "$(grep -cF "${recoveryRef}@sha256:<not traced>" <<< "$output")" -ge 3 ]
+  # The lookup command itself is still traced.
+  grep -qF "skopeo inspect --no-tags --format '{{.Digest}}' docker://${recoveryRef}" <<< "$output"
+
+  ResetRun
+  typeset image=''; image="registry.test/recovery:v1@sha256:$(printf 'f%.0s' {1..64})"
+  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__RECOVERY__IMAGE="$image")
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 0 ]
+  grep -qF -- "--recovery-image $image --memory-dump-pvc" <<< "$(grep '^preflight ' "$callLog")"
+  grep -qF -- "--recovery-image $image --memory-dump-pvc" <<< "$(grep '^watcher ' "$callLog")"
+  RefuteCall '^skopeo '
+  [[ "$output" != *"${image#*@sha256:}"* ]]
+  [ "$(grep -cF 'registry.test/recovery:v1@sha256:<not traced>' <<< "$output")" -ge 3 ]
+}
+
+@test 'a piped watch run without BSOD_DET__ARMED__TIMEOUT uses 3600 seconds; overrides and errors are unchanged' {
+  MakeStubTree
+  typeset item=''
+  # Unset, empty, or unset with piped input that must not be read as an answer: 3600 seconds, nothing prompted.
+  printf '60\n' > "$BATS_TMPDIR/answers"
+  for item in unset empty piped; do
+    ResetRun
+    runStdin=/dev/null; runEnvArr=()
+    [ "$item" != empty ] || runEnvArr=(BSOD_DET__ARMED__TIMEOUT=)
+    [ "$item" != piped ] || runStdin="$BATS_TMPDIR/answers"
+    RunRunner "$stubRunner" --mode watch
+    [ "$status" -eq 0 ]
+    [[ "$output" != *'Watch timeout in seconds'* ]]
+    [[ "$output" == *'within 3600s (BSOD_DET__ARMED__TIMEOUT).'* ]]
+    grep -qxF 'watcher-env armedTimeout=3600' "$callLog"
+  done
+  runStdin=/dev/null
+
+  # An explicit valid value is used as given.
+  ResetRun
+  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=120)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 0 ]; grep -qxF 'watcher-env armedTimeout=120' "$callLog"
+
+  # Invalid values are refused as before, before any helper or cluster call.
+  for item in 1h 0 -5; do
+    ResetRun
+    runEnvArr=(BSOD_DET__ARMED__TIMEOUT="$item")
+    RunRunner "$stubRunner" --mode watch
+    [ "$status" -eq 1 ]; [[ "$output" == *'BSOD_DET__ARMED__TIMEOUT must be a positive integer'* ]]
+    AssertNoSideEffects
+  done
+}
+
+@test 'failures before arming stop the run without starting the watcher' {
+  MakeStubTree
+  runEnvArr=(PREFLIGHT_STATUS=4)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 4 ]; [[ "$output" == *'preflight failed with status 4'* ]]
+  grep -q '^preflight ' "$callLog"
+  RefuteCall '^oc |^guest-agent |^watcher '
+
+  ResetRun
+  runEnvArr=(PREFLIGHT_SLEEP=20 BSOD_DET__PREFLIGHT__TIMEOUT=1)
+  typeset -i started=SECONDS
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 124 ]; [ "$((SECONDS - started))" -lt 10 ]
+  [[ "$output" == *'preflight failed with status 124 (124: BSOD_DET__PREFLIGHT__TIMEOUT expired)'* ]]
+  grep -qx 'preflight TERM' "$callLog"
+  RefuteCall '^oc |^guest-agent |^watcher '
+
+  typeset metadata=''
+  for metadata in '{"launcherPod":"launcher-pod"}' '{"launcherPod":"","domain":"fixture-ns_fixture-vm"}' \
+      '{"launcherPod":null,"domain":"fixture-ns_fixture-vm"}' 'not-json'; do
+    ResetRun
+    runEnvArr=(METADATA_RAW="$metadata")
+    RunRunner "$stubRunner" --mode watch
+    [ "$status" -eq 1 ]; [[ "$output" == *'preflight metadata does not name the launcher Pod and domain'* ]]
+    RefuteCall '^oc |^guest-agent |^watcher '
+  done
+}
+
+@test 'watcher readiness failures stop the run before it reports the watcher armed' {
+  MakeStubTree
+  runEnvArr=(WATCHER_MODE=exit-early)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 3 ]; [[ "$output" == *'watcher exited (status 3) before publishing readiness'* ]]
+  [[ "$output" != *'watcher armed for'* ]]; RefuteCall 'get vm/'
+
+  ResetRun
+  runEnvArr=(WATCHER_MODE=exit-zero)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 1 ]; [[ "$output" == *'watcher exited (status 0) before publishing readiness'* ]]
+  [[ "$output" != *'watcher armed for'* ]]; RefuteCall 'get vm/'
+
+  ResetRun
+  runEnvArr=(WATCHER_MODE=stale-ready BSOD_DET__READY__TIMEOUT=2)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 1 ]; [[ "$output" == *'watcher readiness timed out after 2s'* ]]
+  grep -qx 'watcher TERM' "$callLog"
+  [[ "$output" != *'watcher armed for'* ]]; RefuteCall 'get vm/'
+}
+
+@test 'post-arm failures: watcher status, current-run summary and VM state are enforced' {
+  MakeStubTree
+  typeset item=''
+  for item in 'WATCHER_EXIT=6|6|watcher/recovery pipeline failed with status 6' \
+      'SUMMARY_OK=false|1|current-run evidence summary is absent or reports failure' \
+      'SUMMARY_RUN=other-run|1|current-run evidence summary is absent or reports failure' \
+      "VM_STATUS=Running|1|VM fixture-ns/fixture-vm is 'Running' after extraction, expected Stopped" \
+      'VM_STATUS_EXIT=7|1|cannot read the status of VM fixture-ns/fixture-vm after extraction'; do
+    ResetRun
+    runEnvArr=("${item%%|*}")
+    RunRunner "$stubRunner" --mode watch
+    item="${item#*|}"
+    [ "$status" -eq "${item%%|*}" ]
+    [[ "$output" == *"${item#*|}"* ]]
+  done
+}
+
+@test 'INT or TERM while the watcher is armed exits 130 or 143 and stops the watcher' {
+  MakeStubTree
+  typeset item='' signal=''
+  typeset -i rc=0 started=0
+  for item in INT:130 TERM:143; do
+    signal="${item%%:*}"
+    ResetRun
+    runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 WATCHER_MODE=hold)
+    StartRunner "$stubRunner" --mode watch
+    started=SECONDS; rc=0
+    WaitForCall '^watcher ready$'
+    kill -s "$signal" "$runnerPid"
+    wait "$runnerPid" || rc=$?
+    [ "$rc" -eq "${item#*:}" ]; [ "$((SECONDS - started))" -lt 20 ]
+    grep -qx 'watcher TERM' "$callLog"
+    RefuteCall 'get vm/'
+  done
+}
+
+@test 'INT or TERM during preflight stops preflight at once and never arms the watcher' {
+  MakeStubTree
+  typeset item='' signal=''
+  typeset -i rc=0 started=0
+  for item in INT:130 TERM:143; do
+    signal="${item%%:*}"
+    ResetRun
+    runEnvArr=(PREFLIGHT_SLEEP=60)
+    StartRunner "$stubRunner" --mode watch
+    started=SECONDS; rc=0
+    WaitForCall '^preflight '
+    kill -s "$signal" "$runnerPid"
+    wait "$runnerPid" || rc=$?
+    [ "$rc" -eq "${item#*:}" ]; [ "$((SECONDS - started))" -lt 15 ]
+    grep -qx 'preflight TERM' "$callLog"
+    RefuteCall '^oc |^guest-agent |^watcher '
+  done
+}
+
+@test 'failed or hung pre-crash copies are dropped without stopping the run' {
+  MakeStubTree
+  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 DUMPXML_STATUS=1 VMI_HANG=1)
+  typeset -i started=SECONDS
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 0 ]
+  # The hung `oc get vmi/` ends at its hard local deadline (10 s request timeout + 5 s).
+  [ "$((SECONDS - started))" -ge 14 ]; [ "$((SECONDS - started))" -lt 40 ]
+  typeset outDir=''; outDir="$evidenceRoot/$(RunId)"
+  [ ! -e "$outDir/pre-bsod-domain.xml" ]; [ ! -e "$outDir/vmi-spec.json" ]
+  grep -q '^watcher ready$' "$callLog"
+}
+
+@test 'on a terminal nothing is prompted: a run without --mode or BSOD_DET__ARMED__TIMEOUT watches for 3600 seconds' {
+  MakeStubTree
+  # Typed text is never read as an answer.
+  RunOnTerminal $'intentional\n0x01\n' "$stubRunner"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *'Mode ('* && "$output" != *'Watch timeout in seconds'* && "$output" != *'crash type'* ]]
+  [[ "$output" == *'watching passively; nothing is injected.'* ]]
+  grep -qxF 'watcher-env armedTimeout=3600' "$callLog"
+  [[ "$(RunId)" == *-watch-* ]]
+}
+
+# The remaining tests run the runner in place against the real base preflight-rhov.sh and watch-crash.sh.
+UseRealHelpers() {
+  echo fixture-evidence-pvc > "$evidenceRoot/.bsod-storage-identity"
+  runEnvArr=(BSOD_DET__EVIDENCE__STORAGE_ID=fixture-evidence-pvc BSOD_DET__MEMORY__DUMP_PVC=fixture-memory
+    BSOD_DET__SNAPSHOT__CLASS=fixture-snapshot-class "$@")
+}
+
+@test 'real helpers: watch run does not require NotMyFault and arms watch-crash.sh in natural mode' {
+  UseRealHelpers BSOD_DET__ARMED__TIMEOUT=3 GUEST_NMF=false
+  RunRunner "$runner" --mode watch
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'watcher/recovery pipeline failed with status 1'* ]]
+  typeset runId=''; runId="$(RunId)"
+  [ "$(<"$evidenceRoot/$runId/watcher-ready")" = "$runId" ]
+  # The default recovery image was resolved once through the skopeo mock; preflight recorded that pinned reference.
+  [ "$(grep -c '^skopeo ' "$callLog")" -eq 1 ]
+  [ "$(jq -r .recoveryImage "$evidenceRoot/$runId/recovery-metadata.json")" = "$defaultImage" ]
+  jq -e --arg run "$runId" '.runId == $run and .mode == "natural-rhov"' "$evidenceRoot/$runId/evidence-summary.json"
+  RefuteCall 'require-trigger|Remove-Item|exec-crash|^unexpected guest-agent |^virtctl (stop|start)'
+}
+
+@test 'real helpers: TERM during preflight stops it at once and preflight deletes its probe Pod' {
+  UseRealHelpers BSOD_DET__ARMED__TIMEOUT=60 PROBE_PHASE=Pending
+  StartRunner "$runner" --mode watch
+  typeset -i rc=0
+  WaitForCall '^oc get pod bsod-probe-'
+  typeset -i started=SECONDS
+  kill -TERM "$runnerPid"
+  wait "$runnerPid" || rc=$?
+  [ "$rc" -eq 143 ]; [ "$((SECONDS - started))" -lt 15 ]
+  grep -qE '^oc delete pod bsod-probe-[a-z0-9-]+ -n fixture-ns --ignore-not-found' "$callLog"
+  RefuteCall 'ping|Remove-Item|exec-crash|^virtctl (stop|start)'
+}
