@@ -49,7 +49,7 @@ Arguments after the script name go to pytest:
 
 | File | Covers |
 |---|---|
-| `test--artifacts.py` | `Classify`, `ArtifactType`, `validate-artifact` output and `Sha256File` on synthetic PNG, dump, ELF, tar.gz, EVTX, JSON and log files, and the read-only check of the offline extraction archive (complete, partial, empty, unsafe, linked, corrupt and truncated archives, and its member list against the extractor's file map, read as text) |
+| `test--artifacts.py` | `Classify`, `ArtifactType`, `validate-artifact` output and `Sha256File` on synthetic PNG, dump, ELF, tar.gz, EVTX, JSON and log files, the read-only check of the offline extraction archive (complete, partial, empty, unsafe, linked, corrupt and truncated archives, and its member list against the extractor's file map, read as text), and the representative run directory: exactly its 13 top-level regular files with their kinds and formats, the archives read in memory, the pipeline log and the run-ID readiness marker, and each name's producer (read as text) |
 | `test--evidence-summary.py` | `write-summary`: required kinds per mode (natural and snapshot recovery; unknown modes are refused), obsolete stage results neither required nor interpreted, checksum manifest (hashes, coverage, malformed, empty and duplicate lines), stage errors, skipped symlinks |
 | `test--decisions.py` | `decision` outcomes and precedence, `AdvanceProgress`, the `progress-step` state file, `ParseDomstats`, and `map-disk` on the shared samples in [`../fixtures/`](../fixtures/) |
 | `test--isolation.py` | The isolation rules below (inert self-tests), and that every fixture is registered |
@@ -90,9 +90,9 @@ local code.
   `Popen` recognized as the stand-in and its real backend replaced by a sentinel, and the audit hook is driven by
   synthetic `sys.audit` events (which perform no operation).
 - All inputs are built by [`../bsod_fixture/libs/artifacts.py`](../bsod_fixture/libs/artifacts.py) (headers, chunk
-  CRCs and ELF program headers only) or read from the shared samples in `../fixtures/`. The one exception is
-  `src/scripts/host/extract--guest-os--crash-info.sh`, read as text only (never run) to compare its file map with the
-  archive check.
+  CRCs and ELF program headers only) or read from the shared samples in `../fixtures/`. The exceptions are scripts
+  read as text only (never run) to check contracts: the extractor's file map and the producers' run-directory paths
+  (`test--artifacts.py`), and the runner's interface (`test--bsoddet.py`).
 
 ## Fixtures
 
@@ -104,11 +104,21 @@ The reusable fixtures and their helpers have one source, the `bsod_fixture.libs`
 | `fxtOfflineModuleGuard` | module, autouse | The process and network refusals above |
 | `fxtOfflineGuard` | function, autouse | The per-test environment above |
 | `fxtEvidenceDir` | function | An empty run directory under `tmp_path` |
-| `fxtArtifacts` | function | `ArtifactFactory` writing synthetic artifacts into `fxtEvidenceDir` |
+| `fxtArtifacts` | function | `ArtifactFactory` writing synthetic artifacts into `fxtEvidenceDir`, one at a time or as the representative run (`RepresentativeRun()`) |
 | `fxtReliability` | module | `reliability.py` as a module |
 | `fxtRunReliability` | function | `(argList) -> (exit status, JSON output)` for one `reliability.py` command |
 | `fxtSampleFile` | function | `(name) -> path` of a read-only sample in `../fixtures/` |
 | `fxtBSODdet` | function | `FxtObjBSODdet` whose `bsodDet.Watch()` runs `bsod-runner.sh --mode watch` for an opted-in target only; setup starts nothing (see [`../bsod_fixture/README.md`](../bsod_fixture/README.md)) |
+
+`RepresentativeRun()` writes a fixture contract for one passive run directory (named after its run ID): the
+12 files the runner, preflight, watcher and extractor write before the summary, which `write-summary` adds as the
+13th. `test--artifacts.py` holds them to exactly `bsod-screenshot.png`, `domain-bsod.xml`, `evidence-summary.json`,
+`guest-fs--crash-info--sda3.tgz`, `host-signals.json`, `launcher-compute.log`, `pre-bsod-domain.xml`,
+`recovery-metadata.json`, `stage-errors.jsonl`, `vmi-spec.json`, `vm-memory.elf.tar.gz`, `watcher.log` and
+`watcher-ready`, all regular files. The Windows dump copy is a small inert PAGEDU64 header inside the extraction
+archive (laid out as `tar zc -C <dir> ./` writes it), never a top-level file, and the memory capture is a separate
+synthetic ELF core archive. This is a fixture contract, not a claim that every real run writes all 13 entries or no
+optional artifact.
 
 ## Conventions
 
