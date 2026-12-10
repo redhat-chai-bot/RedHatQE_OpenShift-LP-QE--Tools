@@ -647,7 +647,12 @@ case "$(jq -r .execute <<<"${qmp}")" in
   (guest-exec) jq -c .arguments <<<"${qmp}" > "${AGENT_LOG}.last"; echo '{"return":{"pid":4242}}';;
   (guest-exec-status)
     typeset out='{"windows":true,"dumpParent":true,"notMyFault":false}'
-    if grep -q -- '"-File"' "${AGENT_LOG}.last"; then
+    if grep -q -- '"-File"' "${AGENT_LOG}.last" && [[ -n "${PSFILE_EXIT:-}" ]]; then
+      # A guest execution policy that blocks the script: PowerShell's error on stderr and its exit code, no output.
+      jq -cn --argjson code "${PSFILE_EXIT}" --arg err "$(printf '%s' 'validate-crash-settings.ps1 cannot be loaded because running scripts is disabled on this system.' | base64 -w0)" \
+        '{return:{exited:true,exitcode:$code,"err-data":$err}}'
+      exit 0
+    elif grep -q -- '"-File"' "${AGENT_LOG}.last"; then
       out='{"script":"validate-crash-settings.ps1","action":"validated","ok":true,"matchesRecommended":true,"current":{"AutoReboot":0},"pageFile":{"adequate":true}}'
     elif grep -q 'MEMORY.DMP' "${AGENT_LOG}.last"; then out='[]'
     fi
@@ -660,6 +665,20 @@ EOF
     printf '#!/usr/bin/env bash\necho "blocked: %s $*" >> "${OC_LOG}.blocked"\nexit 97\n' "${tool}" > "${BATS_TMPDIR}/mockbin/${tool}"
   done
   chmod +x "${BATS_TMPDIR}/mockbin/"{python3,oc,curl,virsh,kubectl}
+}
+
+# RunStubPassivePreflight [VAR=value...]: a passive preflight (no --require-trigger, no BSOD_DET__GUEST_AGENT__BIN) from
+#   the isolated MakePreflightTree app, in a cleared environment with the MakeBridgeAgentMocks mocks first on PATH. An
+#   inherited BSOD_DET__NS for another namespace must not redirect the bridge.
+RunStubPassivePreflight() {
+  run env -i PATH="${BATS_TMPDIR}/mockbin:${PATH}" HOME="${BATS_TMPDIR}" TMPDIR="${BATS_TMPDIR}" KUBECONFIG=/dev/null \
+    REAL_PYTHON="${REAL_PYTHON}" EVIDENCE_ROOT="${EVIDENCE_ROOT}" FIXTURE_DIR="${fixtures}" OC_LOG="${OC_LOG}" AGENT_LOG="${AGENT_LOG}" \
+    APPLY_LOG="${BATS_TMPDIR}/apply.log" GA_LOG="${BATS_TMPDIR}/guest-agent.log" BSOD_DET__NS=other-ns "$@" \
+    bash "${preflightBin}" --ns fixture-ns --vm fixture-vm --out "${EVIDENCE_ROOT}/fixture-run-001" \
+      --metadata "${EVIDENCE_ROOT}/fixture-run-001/recovery-metadata.json" --run-id fixture-run-001 \
+      --evidence-mount "${EVIDENCE_ROOT}" --evidence-volume-kind pvc --evidence-storage-id fixture-evidence-pvc \
+      --snap-class fixture-snapshot-class --recovery-image registry.test/recovery@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+      --memory-dump-pvc fixture-memory
 }
 
 @test 'preflight-rhov.sh as shipped runs bridge--host-guest through BSOD_DET__GUEST_AGENT__BIN for ping, psfile and exec' {
@@ -689,58 +708,69 @@ EOF
   [ "$(grep -ci 'executionpolicy' "${AGENT_LOG}" || true)" -eq 0 ]
 }
 
-@test 'a passive preflight sends its fixed guest checks through bridge--host-guest and keeps guest-agent.py for psfile' {
+@test 'a passive preflight sends every guest call through bridge--host-guest and needs no guest-agent.py' {
   export EVIDENCE_ROOT="${BATS_TMPDIR}/evidence" OC_LOG="${BATS_TMPDIR}/oc.log" AGENT_LOG="${BATS_TMPDIR}/agent.log"
   mkdir -p "${EVIDENCE_ROOT}/fixture-run-001"; echo fixture-evidence-pvc > "${EVIDENCE_ROOT}/.bsod-storage-identity"
   MakeBridgeAgentMocks
   MakePreflightTree
-  # The real bridge, and a guest-agent.py stand-in that answers only psfile, with a matching validator result.
+  # The real bridge, and no guest-agent.py at all: a passive run must not need it.
   ln -s "${hostDir}/bridge--host-guest.py" "${BATS_TMPDIR}/app/src/scripts/host/bridge--host-guest.py"
-  cat > "${BATS_TMPDIR}/app/src/scripts/host/guest-agent.py" <<'EOF'
-import json, os, sys
-with open(os.environ['GA_LOG'], 'a', encoding='utf-8') as log:
-    log.write(' '.join(sys.argv[1:]) + '\n')
-if sys.argv[1:2] != ['psfile']:
-    sys.exit(91)
-print(json.dumps({'script': 'validate-crash-settings.ps1', 'action': 'validated', 'ok': True,
-                  'matchesRecommended': True, 'current': {'AutoReboot': 0}, 'pageFile': {'adequate': True}}))
-EOF
-  # No --require-trigger and no BSOD_DET__GUEST_AGENT__BIN: the default helpers of a passive run. An inherited
-  #   BSOD_DET__NS for another namespace must not redirect the bridge.
-  RunPassivePreflight() {
-    run env -i PATH="${BATS_TMPDIR}/mockbin:${PATH}" HOME="${BATS_TMPDIR}" TMPDIR="${BATS_TMPDIR}" KUBECONFIG=/dev/null \
-      REAL_PYTHON="${REAL_PYTHON}" EVIDENCE_ROOT="${EVIDENCE_ROOT}" FIXTURE_DIR="${fixtures}" OC_LOG="${OC_LOG}" AGENT_LOG="${AGENT_LOG}" \
-      APPLY_LOG="${BATS_TMPDIR}/apply.log" GA_LOG="${BATS_TMPDIR}/guest-agent.log" BSOD_DET__NS=other-ns \
-      bash "${preflightBin}" --ns fixture-ns --vm fixture-vm --out "${EVIDENCE_ROOT}/fixture-run-001" \
-        --metadata "${EVIDENCE_ROOT}/fixture-run-001/recovery-metadata.json" --run-id fixture-run-001 \
-        --evidence-mount "${EVIDENCE_ROOT}" --evidence-volume-kind pvc --evidence-storage-id fixture-evidence-pvc \
-        --snap-class fixture-snapshot-class --recovery-image registry.test/recovery@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-        --memory-dump-pvc fixture-memory
-  }
-  RunPassivePreflight
+  rm "${BATS_TMPDIR}/app/src/scripts/host/guest-agent.py"
+  RunStubPassivePreflight
   [ "${status}" -eq 0 ]
   [ ! -e "${OC_LOG}.blocked" ]
-  # guest-agent.py ran once, for the crash-settings validation only.
-  [ "$(wc -l < "${BATS_TMPDIR}/guest-agent.log")" -eq 1 ]
-  grep -qE '^psfile .*/validate-crash-settings\.ps1 --companion .*/crash-control\.json ' "${BATS_TMPDIR}/guest-agent.log"
-  # The bridge ran the ping and the two fixed exec checks, each against the exported launcher Pod (compute container)
-  #   and <ns>_<vm> domain, and uploaded nothing.
+  # Every agent command targets the exported launcher Pod (compute container) and <ns>_<vm> domain: the ping, the
+  #   validator upload and run, and the two fixed exec checks.
   typeset agentCall='^-n fixture-ns exec virt-launcher-fixture-vm-current -c compute -- '
   agentCall+='virsh qemu-agent-command --timeout [0-9]+ fixture-ns_fixture-vm \{"execute": "guest-'
   [ "$(grep -cvE "${agentCall}" "${AGENT_LOG}" || true)" -eq 0 ]
   grep -qF -- '--timeout 10 fixture-ns_fixture-vm {"execute": "guest-ping"}' "${AGENT_LOG}"
-  [ "$(grep -c '"execute": "guest-exec"' "${AGENT_LOG}")" -eq 2 ]
+  grep -qF '"path": "C:\\Windows\\Temp\\validate-crash-settings.ps1", "mode": "wb"' "${AGENT_LOG}"
+  grep -qF '"path": "C:\\Windows\\Temp\\crash-control.json", "mode": "wb"' "${AGENT_LOG}"
+  grep -qF '"arg": ["-NoProfile", "-File", "C:\\Windows\\Temp\\validate-crash-settings.ps1", "-dataFile", "C:\\Windows\\Temp\\crash-control.json"]' "${AGENT_LOG}"
+  [ "$(grep -ci 'executionpolicy' "${AGENT_LOG}" || true)" -eq 0 ]
+  [ "$(grep -c '"execute": "guest-exec"' "${AGENT_LOG}")" -eq 3 ]
   grep -q 'dumpParent=' "${AGENT_LOG}"; grep -q 'MEMORY.DMP' "${AGENT_LOG}"
-  [ "$(grep -c 'guest-file' "${AGENT_LOG}" || true)" -eq 0 ]
   [ "$(jq -c .preCrashInventory "${EVIDENCE_ROOT}/fixture-run-001/recovery-metadata.json")" = '[]' ]
+
+  # With an explicit BSOD_DET__GUEST_AGENT__BIN the override path is unchanged: it still requires guest-agent.py.
+  rm -rf "${EVIDENCE_ROOT}/fixture-run-001"; mkdir "${EVIDENCE_ROOT}/fixture-run-001"; : > "${AGENT_LOG}"
+  RunStubPassivePreflight BSOD_DET__GUEST_AGENT__BIN="${hostDir}/bridge--host-guest.py"
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *'watcher helper is missing or not readable: '*'/guest-agent.py'* ]]
+  [ ! -s "${AGENT_LOG}" ]
 
   # Without the bridge a passive run stops while its local inputs are checked, before any guest call.
   rm "${BATS_TMPDIR}/app/src/scripts/host/bridge--host-guest.py"
-  rm -rf "${EVIDENCE_ROOT}/fixture-run-001"; mkdir "${EVIDENCE_ROOT}/fixture-run-001"; : > "${AGENT_LOG}"
-  RunPassivePreflight
+  RunStubPassivePreflight
   [ "${status}" -ne 0 ]
   [[ "${output}" == *'required file not found under guest/host/bsod-pipeline/data: bridge--host-guest.py'* ]]
-  [ ! -s "${AGENT_LOG}" ]; [ "$(wc -l < "${BATS_TMPDIR}/guest-agent.log")" -eq 1 ]
+  [ ! -s "${AGENT_LOG}" ]
+}
+
+@test 'a passive preflight whose validator a guest execution policy blocks fails without a fallback or metadata' {
+  export EVIDENCE_ROOT="${BATS_TMPDIR}/evidence" OC_LOG="${BATS_TMPDIR}/oc.log" AGENT_LOG="${BATS_TMPDIR}/agent.log"
+  mkdir -p "${EVIDENCE_ROOT}/fixture-run-001"; echo fixture-evidence-pvc > "${EVIDENCE_ROOT}/.bsod-storage-identity"
+  MakeBridgeAgentMocks
+  MakePreflightTree
+  ln -s "${hostDir}/bridge--host-guest.py" "${BATS_TMPDIR}/app/src/scripts/host/bridge--host-guest.py"
+  # A guest-agent.py stand-in that would answer psfile successfully: it must never be called.
+  cat > "${BATS_TMPDIR}/app/src/scripts/host/guest-agent.py" <<'EOF'
+import json, os, sys
+with open(os.environ['GA_LOG'], 'a', encoding='utf-8') as log:
+    log.write(' '.join(sys.argv[1:]) + '\n')
+print(json.dumps({'script': 'validate-crash-settings.ps1', 'action': 'validated', 'ok': True,
+                  'matchesRecommended': True, 'current': {'AutoReboot': 0}, 'pageFile': {'adequate': True}}))
+EOF
+  RunStubPassivePreflight PSFILE_EXIT=1
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *'guest crash-setting validation failed (passive run: the guest execution policy applies, nothing is bypassed; a refusal shows above)'* ]]
+  [[ "${output}" == *'running scripts is disabled on this system'* ]]
+  # The validator ran once through the bridge with no execution-policy override; nothing was retried or checked after it.
+  [ "$(grep -c '"-File"' "${AGENT_LOG}")" -eq 1 ]; [ "$(grep -ci 'executionpolicy' "${AGENT_LOG}" || true)" -eq 0 ]
+  [ ! -e "${BATS_TMPDIR}/guest-agent.log" ]
+  [ "$(grep -c 'dumpParent=\|MEMORY.DMP' "${AGENT_LOG}" || true)" -eq 0 ]
+  [ ! -e "${EVIDENCE_ROOT}/fixture-run-001/recovery-metadata.json" ]
 }
 
 @test 'source contracts: bsod-watcher.sh captures evidence to files and hands recovery to the extractor by metadata' {

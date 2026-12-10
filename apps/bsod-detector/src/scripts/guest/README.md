@@ -5,7 +5,7 @@ PowerShell scripts that run **inside the Windows guest**. Paths are relative to 
 | Script                        | Purpose                                                                                                                                                   | How it runs                                                                                                                           |
 |-------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------|
 | `configure--OS.ps1`           | Prepare the golden image: crash-dump registry values, page file and, optionally, the VirtIO storage drivers and the QEMU Guest Agent. Safe to run again.  | By hand in an elevated PowerShell session inside the guest. No script in this repository calls it.                                    |
-| `validate-crash-settings.ps1` | Read-only check that the live crash-dump settings match `src/data/crash-control.json`; changes nothing.                                                   | `src/scripts/host/preflight-rhov.sh` through `guest-agent.py psfile` (see [Guest-agent communication](#guest-agent-communication)).   |
+| `validate-crash-settings.ps1` | Read-only check that the live crash-dump settings match `src/data/crash-control.json`; changes nothing.                                                   | `src/scripts/host/preflight-rhov.sh` through `bridge--host-guest.py psfile` in a passive run, else `guest-agent.py psfile` (or the `BSOD_DET__GUEST_AGENT__BIN` command) (see [Guest-agent communication](#guest-agent-communication)).   |
 
 `configure--OS.ps1` replaces the earlier separate pre-reboot and post-reboot golden-image scripts, which are no longer
 in this directory. Unlike those scripts, it does not install pvpanic, change the Windows recovery settings, set
@@ -96,7 +96,8 @@ The script never restarts Windows. `needReboot` is `true` when the run:
 - changed the page-file setting, or
 - found the active page file missing or smaller than the computed size.
 
-Golden-image workflow:
+Golden-image workflow (a `watch`-mode preflight later runs the validator under the image's own PowerShell execution
+policy, without an override, so that policy must allow the uploaded script):
 1. Run `.\configure--OS.ps1`, with `-task` if the drivers or the guest agent are needed.
 2. If it reports `success: false`, fix the cause given in `note` and run it again with the same `-task`.
 3. If it reports `needReboot: true`, restart Windows yourself and run `.\configure--OS.ps1` again without `-task`.
@@ -187,26 +188,34 @@ staging, registry-write or reboot code) and runs preflight against stubbed valid
 
 ## Guest-agent communication
 
-How `preflight-rhov.sh` runs `validate-crash-settings.ps1`:
+How `preflight-rhov.sh` runs `validate-crash-settings.ps1` in a passive run (no `--require-trigger` and no
+`BSOD_DET__GUEST_AGENT__BIN`):
 
 ```
-host: guest-agent.py psfile validate-crash-settings.ps1 --companion crash-control.json C:\Windows\Temp\crash-control.json -- -dataFile C:\Windows\Temp\crash-control.json
+host: bridge--host-guest.py psfile validate-crash-settings.ps1 --companion crash-control.json C:\Windows\Temp\crash-control.json -- -dataFile C:\Windows\Temp\crash-control.json
   ↓
-oc exec virt-launcher-<vm>-<hash>
+oc exec virt-launcher-<vm>-<hash> -c compute
   ↓
 virsh qemu-agent-command <ns>_<vm> '<QMP JSON>'
   ↓
 qemu-guest-agent (Windows service)
   ↓
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Windows\Temp\validate-crash-settings.ps1 -dataFile C:\Windows\Temp\crash-control.json
+powershell.exe -NoProfile -File C:\Windows\Temp\validate-crash-settings.ps1 -dataFile C:\Windows\Temp\crash-control.json
   ↓
 stdout/stderr captured → returned to host
 ```
+
+The bridge adds no execution-policy override, so the guest's configured PowerShell execution policy applies: it must
+let the uploaded validator run. A policy that blocks it stops preflight, with PowerShell's refusal on the line before
+`guest crash-setting validation failed (passive run: the guest execution policy applies, nothing is bypassed; a refusal shows above)`, and there is no retry through
+`guest-agent.py`. A `--require-trigger` run still uses `guest-agent.py psfile`, which runs the script with
+`-ExecutionPolicy Bypass`, and an explicit `BSOD_DET__GUEST_AGENT__BIN` command is used as it is.
 
 Scripts run this way run as `NT AUTHORITY\SYSTEM`: full Windows privilege, no interactive input.
 
 ## Related
 
 - `src/data/crash-control.json`: recommended values and required absences read by `validate-crash-settings.ps1`.
-- `src/scripts/host/guest-agent.py`: execution tunnel.
+- `src/scripts/host/bridge--host-guest.py`: guest-agent bridge used by a passive preflight.
+- `src/scripts/host/guest-agent.py`: execution tunnel used by a `--require-trigger` preflight.
 - `src/scripts/host/preflight-rhov.sh`: runs `validate-crash-settings.ps1` and validates its output.

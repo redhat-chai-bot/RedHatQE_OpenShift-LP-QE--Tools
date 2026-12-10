@@ -60,9 +60,9 @@ runs `preflight-rhov.sh` itself. Run `bsod-watcher.sh --help` for the options.
 - The target comes from `BSOD_DET__NS` (or `BSOD_DET__NAMESPACE`), `BSOD_DET__VM__NAME` and `BSOD_DET__POD__NAME`, validated
   before any `oc` call; the domain is always `<ns>_<vm>` and nothing is discovered.
 - `psfile` adds no `-ExecutionPolicy` override, so the guest's configured policy applies.
-- `preflight-rhov.sh` runs it for the agent ping and its two fixed read-only guest checks in a passive run (no
-  `--require-trigger` and no `BSOD_DET__GUEST_AGENT__BIN`), and for every guest call when `BSOD_DET__GUEST_AGENT__BIN`
-  names it.
+- `preflight-rhov.sh` runs it for every guest call of a passive run (no `--require-trigger` and no
+  `BSOD_DET__GUEST_AGENT__BIN`): the agent ping, the read-only crash-settings validation and the two fixed checks, and
+  for every guest call when `BSOD_DET__GUEST_AGENT__BIN` names it.
   `bsod-runner.sh` reads that variable too, so do not point it at the bridge for an `intentional` run: the bridge has no
   crash launcher.
 
@@ -88,8 +88,9 @@ without `--metadata`. Each creates `RUN_DIR` inside the evidence directory befor
 **Prerequisites**:
 - Local tools: `oc`, `virtctl` (with `memory-dump get` and `memory-dump download`), `jq`, `python3`, `sha256sum`, `findmnt`,
   `timeout`, `realpath`, `sync`.
-- Host helpers in this directory: readable `guest-agent.py` (run by preflight and `bsod-runner.sh`; a passive preflight also
-  runs `bridge--host-guest.py`, found by name, which needs Python 3.9 or later) and `reliability.py` (run
+- Host helpers in this directory: readable `guest-agent.py` (run by a `--require-trigger` preflight and by `bsod-runner.sh`
+  for its `intentional`-mode commands; not needed by a passive preflight without `BSOD_DET__GUEST_AGENT__BIN`, which
+  runs `bridge--host-guest.py` instead, found by name, Python 3.9 or later) and `reliability.py` (run
   by preflight and `bsod-watcher.sh`), and executable `extract--guest-os--crash-info.sh` and `collect-host-signals.sh` (run by
   `bsod-watcher.sh` after a crash). They are required even when `BSOD_DET__GUEST_AGENT__BIN` or the watcher's
   `BSOD_DET__HOST_SIGNALS__BIN` replaces one of them.
@@ -108,8 +109,8 @@ to download, stage or run any program. There is no fallback to `configure-dumps.
 `BSOD_DET__CONFIGURE__DUMPS` is only a deprecated alias for the validator path, and a file with any other name is refused.
 
 **Input discovery**: input files are found by name, so preflight does not hardcode which directory each one is in.
-`validate-crash-settings.ps1`, `crash-control.json`, `guest-agent.py`, `reliability.py` and, for a passive run,
-`bridge--host-guest.py` are looked up in
+`validate-crash-settings.ps1`, `crash-control.json`, `reliability.py`, and either `bridge--host-guest.py` (a passive run
+without `BSOD_DET__GUEST_AGENT__BIN`) or `guest-agent.py` (any other run) are looked up in
 `src/scripts/guest`, `src/scripts/host`, `src/scripts/bsod-pipeline` (skipped when absent) and `src/data`. Exactly one regular
 file must match; a missing file or a name found in more than one directory is fatal.
 
@@ -166,13 +167,15 @@ recorded unchanged in the metadata. Offline extraction selects its own image (`B
 | `BSOD_DET__VALIDATE__CRASH_SETTINGS` | found by name | Guest validator path; the file must be named `validate-crash-settings.ps1` |
 | `BSOD_DET__CONFIGURE__DUMPS` | — | Deprecated alias for `BSOD_DET__VALIDATE__CRASH_SETTINGS` (same name rule) |
 | `BSOD_DET__CRASH_CONTROL__FILE` | found by name | `crash-control.json` path |
-| `BSOD_DET__GUEST_AGENT__BIN` | `python3 guest-agent.py`; a passive run uses `bridge--host-guest.py` for the ping and fixed checks | Guest-agent command for every guest call when set (tests use a stub) |
+| `BSOD_DET__GUEST_AGENT__BIN` | `python3 guest-agent.py`; a passive run uses `bridge--host-guest.py` for every guest call | Guest-agent command for every guest call when set (tests use a stub) |
 
 For `guest-agent.py` and `bridge--host-guest.py`, preflight exports `BSOD_DET__NAMESPACE`, `BSOD_DET__VM__NAME`,
-`BSOD_DET__POD__NAME` and `BSOD_DET__DOMAIN__NAME`. In a passive run the agent ping and the two fixed read-only guest
-checks (guest paths, pre-crash dump inventory) go through the bridge; the crash-settings validation keeps
-`guest-agent.py`, whose `psfile` overrides the guest's execution policy. A `--require-trigger` run uses `guest-agent.py`
-for every guest call, as before.
+`BSOD_DET__POD__NAME` and `BSOD_DET__DOMAIN__NAME`. In a passive run every guest call goes through the bridge: the agent
+ping, the read-only crash-settings validation and the two fixed checks (guest paths, pre-crash dump inventory). The
+bridge's `psfile` adds no execution-policy override, so a guest policy that blocks the validator stops the run with
+PowerShell's refusal followed by `guest crash-setting validation failed (passive run: the guest execution policy applies, nothing is bypassed; a refusal shows above)`, and it is not retried through `guest-agent.py`. That suffix is added to every failed passive
+validation, so the cause is the preceding output. A `--require-trigger` run uses `guest-agent.py` for every
+guest call, as before, and `BSOD_DET__GUEST_AGENT__BIN`, when set, replaces the helper for every call.
 
 **Output**: the `--metadata` file (schema 2): `runId`, `outputDir`, `namespace`, `vm`, `launcherPod`, `domain`, `node`,
 `guestPvc`, `diskName`, `diskTarget`, `memoryDumpPvc`, `snapshotClass`, `storageClass`, `storageProvisioner`, `storageSize`,

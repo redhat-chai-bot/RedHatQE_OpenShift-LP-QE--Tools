@@ -9,7 +9,7 @@ component pull requests into one change against `feat/add-bsod-detector`:
 
 | Pull request | Included |
 |---|---|
-| #65 | `src/scripts/host/bridge--host-guest.py`, the guest-agent bridge `bsod-watcher.sh` uses. `guest-agent.py` is kept for preflight's crash-settings validation and `--require-trigger` runs and for the runner's `intentional`-mode guest commands; a passive preflight sends its agent ping and fixed guest checks through the bridge. |
+| #65 | `src/scripts/host/bridge--host-guest.py`, the guest-agent bridge `bsod-watcher.sh` uses. `guest-agent.py` is kept for preflight's `--require-trigger` runs and the runner's `intentional`-mode guest commands; a passive preflight sends every guest call, including the crash-settings validation, through the bridge. |
 | #63 | `src/scripts/host/bsod-watcher.sh`, the passive crash watcher. |
 | #64 | `src/scripts/bsod-pipeline/bsod-runner.sh`, the pipeline entry point; the former crash-injector directory is removed. |
 | #57 | `src/data/crash-control.json`: `DedicatedDumpFile` must be absent; the page file is a `C:` entry of at least RAM + 257 MB. |
@@ -851,7 +851,8 @@ crash-dump registry values and a fixed page file of RAM + 257 MB and removes `De
 ```
 
 Preflight never changes these settings: it runs the read-only `validate-crash-settings.ps1` and stops when they do not
-match `src/data/crash-control.json`. See [`src/scripts/guest/README.md`](src/scripts/guest/README.md).
+match `src/data/crash-control.json`. A `watch`-mode preflight runs it under the image's own PowerShell execution policy,
+without an override, so that policy must allow the uploaded script. See [`src/scripts/guest/README.md`](src/scripts/guest/README.md).
 
 ```text
 apps/bsod-detector/
@@ -864,7 +865,7 @@ apps/bsod-detector/
 │   │   ├── host/
 │   │   │   ├── README.md
 │   │   │   ├── bsod-watcher.sh                # Watcher run by bsod-runner.sh
-│   │   │   ├── bridge--host-guest.py          # QGA bridge used by bsod-watcher.sh
+│   │   │   ├── bridge--host-guest.py          # QGA bridge used by bsod-watcher.sh and a passive preflight
 │   │   │   ├── preflight-rhov.sh              # Pre-run validation
 │   │   │   ├── extract--guest-os--crash-info.sh       # Offline NTFS extraction
 │   │   │   ├── guest-agent.py                 # QGA PowerShell tunnel

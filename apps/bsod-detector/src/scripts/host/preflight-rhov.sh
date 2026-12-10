@@ -172,14 +172,20 @@ for item in ns:namespace vm:VM snapClass:snapshot-class memoryPvc:memory-dump-PV
 
 phase=local-inputs
 [[ -d "${srcDir}" && -r "${srcDir}" && -x "${srcDir}" ]] || Die "host scripts directory not accessible: ${srcDir}"
+# A passive run (no --require-trigger) without BSOD_DET__GUEST_AGENT__BIN makes every guest call through
+# bridge--host-guest.py and does not need guest-agent.py; any other run uses guest-agent.py (or the override) as before.
+typeset -i isBridgeOnly=0
+((cfgArr[isTriggerRequired] != 0)) || [[ -n "${cfgArr[guestAgentBin]}" ]] || isBridgeOnly=1
+typeset -a readHelperArr=(guest-agent.py reliability.py)
+((isBridgeOnly == 0)) || readHelperArr=(reliability.py)
 # bsod-watcher.sh runs the extractor and collect-host-signals.sh from this directory after a crash, and
-# reliability.py through python3; preflight runs guest-agent.py (as bsod-runner.sh does) and reliability.py
-# itself (a passive run also runs bridge--host-guest.py, found by name below). Checking them here stops a run
-# before arming instead of losing the evidence of a crash it cannot process.
+# reliability.py through python3; preflight runs guest-agent.py (as bsod-runner.sh does) or, in a passive run,
+# bridge--host-guest.py (found by name below), and reliability.py itself. Checking them here stops a run before
+# arming instead of losing the evidence of a crash it cannot process.
 for item in extract--guest-os--crash-info.sh collect-host-signals.sh; do
     [[ -f "${srcDir}/${item}" && -x "${srcDir}/${item}" ]] || Die "watcher helper is missing or not executable: ${srcDir}/${item}"
 done
-for item in guest-agent.py reliability.py; do
+for item in "${readHelperArr[@]}"; do
     [[ -f "${srcDir}/${item}" && -r "${srcDir}/${item}" ]] || Die "watcher helper is missing or not readable: ${srcDir}/${item}"
 done
 # Files preflight reads or runs itself are found by name. Each is a separate assignment, so a FindFile
@@ -187,21 +193,23 @@ done
 [[ -n "${cfgArr[validatorScript]}" ]] || cfgArr[validatorScript]="$(FindFile validate-crash-settings.ps1)"
 [[ -n "${cfgArr[crashControlFile]}" ]] || cfgArr[crashControlFile]="$(FindFile crash-control.json)"
 [[ -r "${cfgArr[validatorScript]}" && -r "${cfgArr[crashControlFile]}" ]] || Die 'guest validation inputs are missing'
-typeset guestAgentPy=''; guestAgentPy="$(FindFile guest-agent.py)"
+typeset guestAgentPy=''; ((isBridgeOnly)) || guestAgentPy="$(FindFile guest-agent.py)"
 typeset reliabilityPy=''; reliabilityPy="$(FindFile reliability.py)"
 typeset -a guestAgentArr=(python3 "${guestAgentPy}")
 [[ -z "${cfgArr[guestAgentBin]}" ]] || guestAgentArr=("${cfgArr[guestAgentBin]}")
-# A passive run (no --require-trigger, no BSOD_DET__GUEST_AGENT__BIN) sends its fixed read-only guest checks (agent
-# ping, guest paths, pre-crash dump inventory) through bridge--host-guest.py, which targets only the exported Pod and
-# <ns>_<vm> domain. The crash-settings validation keeps guest-agent.py, whose psfile overrides the guest's execution
-# policy (the bridge's does not). A --require-trigger run, or one with BSOD_DET__GUEST_AGENT__BIN, keeps one helper for
-# every guest call, as before.
+# A passive run without BSOD_DET__GUEST_AGENT__BIN sends its fixed read-only guest calls (agent ping, crash-settings
+# validation, guest paths, pre-crash dump inventory) through bridge--host-guest.py, which targets only the exported Pod
+# and <ns>_<vm> domain. Its psfile adds no execution-policy override, so a guest policy that blocks the validator stops
+# the run; there is no retry through guest-agent.py. A --require-trigger run, or one with BSOD_DET__GUEST_AGENT__BIN,
+# keeps one helper for every guest call, as before.
 typeset -a checkAgentArr=("${guestAgentArr[@]}")
-if ((cfgArr[isTriggerRequired] == 0)) && [[ -z "${cfgArr[guestAgentBin]}" ]]; then
+typeset policyHint=''
+if ((isBridgeOnly)); then
     typeset bridgePy=''; bridgePy="$(FindFile bridge--host-guest.py)"
     [[ -r "${bridgePy}" ]] || Die "guest bridge is not readable: ${bridgePy}"
     # The bridge also reads BSOD_DET__NS; dropping an inherited value keeps it on the namespace preflight exports.
     checkAgentArr=(env -u BSOD_DET__NS python3 "${bridgePy}")
+    policyHint=' (passive run: the guest execution policy applies, nothing is bypassed; a refusal shows above)'
 fi
 for item in get download; do
     RunTimed 10 virtctl memory-dump "${item}" --help 1> /dev/null || Die "virtctl does not provide memory-dump ${item}"
@@ -344,9 +352,9 @@ done
 # Read-only validation: the guest's crash settings must already match crash-control.json (the
 # golden image configures them; nothing is changed or rebooted here).
 typeset -a validatorArgArr=(-dataFile "${cfgArr[guestCtlFile]}")
-typeset validation=''; validation="$(RunTimed 300 "${guestAgentArr[@]}" psfile "${cfgArr[validatorScript]}" \
+typeset validation=''; validation="$(RunTimed 300 "${checkAgentArr[@]}" psfile "${cfgArr[validatorScript]}" \
   --companion "${cfgArr[crashControlFile]}" "${cfgArr[guestCtlFile]}" -- \
-  "${validatorArgArr[@]}")" || Die "guest crash-setting validation failed: ${validation}"
+  "${validatorArgArr[@]}")" || Die "guest crash-setting validation failed${policyHint}: ${validation}"
 # Accepted only as exactly one validate-crash-settings.ps1 JSON result that matches the golden image.
 jq -se 'length == 1' <<<"${validation}" 1> /dev/null || Die "guest crash-setting validator did not return exactly one JSON document: ${validation}"
 jq -e '.script == "validate-crash-settings.ps1" and .action == "validated" and .ok == true and

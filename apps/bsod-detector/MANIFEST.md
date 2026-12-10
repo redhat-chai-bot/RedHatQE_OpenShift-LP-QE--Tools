@@ -24,8 +24,8 @@ A catalog of what ships in this tool and why each file is kept.
 ### Access / lifecycle
 | File | Description |
 |---|---|
-| `bridge--host-guest.py` | qemu-guest-agent bridge (`ping`, `exec`, `put`, `psfile`) on an explicit, validated target; used by `bsod-watcher.sh` and, for a passive run's agent ping and fixed guest checks, `preflight-rhov.sh`. |
-| `guest-agent.py` | Drive a KubeVirt guest via the qemu-guest-agent; used by `preflight-rhov.sh` (its crash-settings validation, and every guest call with `--require-trigger`) and the `intentional`-mode guest commands of `bsod-runner.sh`. |
+| `bridge--host-guest.py` | qemu-guest-agent bridge (`ping`, `exec`, `put`, `psfile`) on an explicit, validated target; used by `bsod-watcher.sh` and, for every guest call of a passive run, `preflight-rhov.sh`. |
+| `guest-agent.py` | Drive a KubeVirt guest via the qemu-guest-agent; used by `preflight-rhov.sh` for every guest call with `--require-trigger` and by the `intentional`-mode guest commands of `bsod-runner.sh`. |
 
 ---
 

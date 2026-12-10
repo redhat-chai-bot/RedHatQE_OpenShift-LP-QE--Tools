@@ -21,7 +21,9 @@ The mode is never implied: without a terminal, `--mode` must be given, and piped
 The runner passes its deadline to the watcher as `BSOD_DET__TIMEOUT__ARMED` and refuses a caller's different value of
 that name. `BSOD_DET__GUEST_AGENT__BIN`, if set, replaces `guest-agent.py` for preflight and for the runner's own guest
 commands; `intentional` mode needs its `exec-crash`, which `bridge--host-guest.py` does not provide. Without it, a
-`watch`-mode preflight sends its agent ping and fixed read-only guest checks through `bridge--host-guest.py`.
+`watch`-mode preflight sends every guest call, including the read-only crash-settings validation, through
+`bridge--host-guest.py`, which adds no execution-policy override: a guest policy that blocks the validator stops the
+run. `intentional` mode keeps `guest-agent.py`.
 
 ## Prerequisites
 
@@ -133,6 +135,7 @@ The helpers write `recovery-metadata.json` (preflight), `watcher-ready`, `watche
 | `must be Kubernetes DNS labels` or `must be pvc, network or csi` | Fix the snapshot class, memory-dump PVC, evidence volume kind or storage ID override. |
 | `evidence mount must be an existing non-symlink directory` | Create the evidence directory (it need not be a mount point), or point `BSOD_DET__EVIDENCE__DIR` at its real path. A symlink or other file at the `watch`-mode default `${HOME}/bsod-evidence` is refused, not replaced. |
 | `preflight failed with status N` | The preceding `preflight-rhov: ERROR:` line names the refused check (for example `guest crash settings do not match the golden image` or `reviewed NotMyFault binary is missing`). 124 means `BSOD_DET__PREFLIGHT__TIMEOUT` expired. |
+| `guest crash-setting validation failed (passive run: the guest execution policy applies, nothing is bypassed; a refusal shows above)` | `watch` mode runs the read-only validator under the guest's configured PowerShell execution policy, which preflight does not bypass. If the line before is PowerShell refusing to run the script, the policy blocked it: nothing was retried and no metadata was written, and the golden image's policy must let the uploaded validator run. Otherwise the preceding output names the failure. |
 | `preflight metadata does not name the launcher Pod and domain` | Preflight wrote incomplete `recovery-metadata.json`; inspect it and start a new run. |
 | `guest dump cleanup command failed or timed out` or `could not be proven` | `intentional` mode only: the guest agent did not confirm that old dumps are gone; nothing was injected. |
 | `watcher exited (status N) before publishing readiness` or `watcher readiness timed out` | Inspect the runner output and, if present, `watcher.log` and `stage-errors.jsonl`; nothing was injected. |

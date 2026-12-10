@@ -314,7 +314,7 @@ class GuestAgentExitTests(unittest.TestCase):
         self.assertEqual(arguments, ['-VerifyOnly'])
 
 
-# bridge--host-guest.py (run by bsod-watcher.sh and, for its fixed checks, a passive preflight-rhov.sh; guest-agent.py
+# bridge--host-guest.py (run by bsod-watcher.sh and, for every guest call, a passive preflight-rhov.sh; guest-agent.py
 #   stays for its other callers): every test replaces
 #   `subprocess.run` with FakeOC and the module clock with FakeClock, so no process, cluster, guest or real sleep is
 #   reachable. The replies and targets below are inline, inert fixtures.
