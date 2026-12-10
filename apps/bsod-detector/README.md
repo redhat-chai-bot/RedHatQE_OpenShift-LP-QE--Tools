@@ -750,7 +750,8 @@ export BSOD_DET__NAMESPACE=<your-namespace>
 bash src/scripts/bsod-pipeline/bsod-runner.sh --mode watch
 ```
 
-See [`src/scripts/bsod-pipeline/README.md`](src/scripts/bsod-pipeline/README.md) for all options.
+See [`src/scripts/bsod-pipeline/README.md`](src/scripts/bsod-pipeline/README.md) for all options. To create a disposable
+test VM from templates, see [`src/spec/README.md`](src/spec/README.md).
 
 Check result:
 ```bash
@@ -880,6 +881,12 @@ apps/bsod-detector/
 │   │       ├── README.md
 │   │       ├── configure--OS.ps1              # Golden-image crash settings and page file (run by hand)
 │   │       └── validate-crash-settings.ps1    # Read-only check run by preflight-rhov.sh
+│   ├── spec/
+│   │   ├── README.md                          # Applying the templates (envsubst, order, S3 Secret, startup)
+│   │   ├── namespace.yaml                     # Namespace with Pod Security labels
+│   │   ├── source-dv.yaml                     # Golden image import from S3 (CDI DataVolume)
+│   │   ├── dv.yaml                            # VM root disk: CSI clone of the source (CDI DataVolume)
+│   │   └── vm-spec.yaml                       # Disposable test VM (KubeVirt VirtualMachine, runStrategy Manual)
 │   └── data/
 │       ├── crash-control.json                 # CrashControl registry values
 │       ├── bugcheck-codes.json                # Windows bugcheck code database

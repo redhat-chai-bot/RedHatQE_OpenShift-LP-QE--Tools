@@ -56,3 +56,17 @@ Runs one evidence run against an explicitly disposable test VM. See
 | File | Description |
 |---|---|
 | `bsod-runner.sh` | Passive runs only (`--mode watch` optional; other modes and unsupported settings are refused): preflight, `bsod-watcher.sh` armed, then current-run summary and Stopped-VM checks. |
+
+---
+
+## src/spec/ — test VM templates
+
+Templates for one disposable Windows test VM, rendered with `envsubst` and applied by an operator; no script in this
+repository applies them. See [`src/spec/README.md`](src/spec/README.md).
+
+| File | Description |
+|---|---|
+| `namespace.yaml` | Namespace with Pod Security labels. |
+| `source-dv.yaml` | CDI DataVolume importing the Windows golden image from S3; the credentials Secret is created outside the repository. |
+| `dv.yaml` | CDI DataVolume for the VM root disk, a CSI clone of the source; the only root-disk definition. |
+| `vm-spec.yaml` | KubeVirt VirtualMachine: `runStrategy: Manual`, static `isa` panic device, UEFI Secure Boot, no cloud-init. |
