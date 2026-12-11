@@ -1,0 +1,2 @@
+# Test-only dependency of the offline pytest suite (run-tests--pytest.sh); the scripts under test need none of it.
+pytest==9.2.*
