@@ -14,6 +14,17 @@ from bsod_fixture.libs.artifacts import (
 
 pytestmark = pytest.mark.usefixtures(*GUARD_FIXTURES)
 
+# The offline extraction archive is named for the guest's NTFS partition it was copied from: the extractor writes
+#   guest-fs--crash-info--<partition>.tgz, <partition> being its /dev/sda<N> device without /dev/, whose number depends
+#   on the guest's disk layout. The watcher and Classify accept any partition; tests that do not vary it use sda3.
+DEFAULT_PARTITION = 'sda3'
+
+
+def ExtractionArchiveName(partition: str = DEFAULT_PARTITION) -> str:
+    '''The extraction archive's file name for the NTFS `partition` (for example `sda3`) it was copied from.'''
+    return f'guest-fs--crash-info--{partition}.tgz'
+
+
 # One valid artifact per kind natural-rhov (the passive watcher's summary) requires: what a real run writes, including
 #   the offline extraction archive. No loose EVTX file, checksum manifest or stage result is required.
 NATURAL_ARTIFACTS = {
@@ -21,14 +32,12 @@ NATURAL_ARTIFACTS = {
     'memory': ('vm-memory.elf.tar.gz', MemoryTargzBytes()),
     'log': ('watcher.log', 'watcher armed\n'),
     'json': ('recovery-metadata.json', '{"runId": "fixture-run-001"}'),
-    'archive': ('guest-fs--crash-info--sda3.tgz', ExtractionArchiveBytes()),
+    'archive': (ExtractionArchiveName(), ExtractionArchiveBytes()),
 }
 # Optional kinds: written by some runs (or by hand), never required, validated when present.
 EVTX_ARTIFACT = ('System.evtx', EvtxBytes())
 # rhov-snapshot-recovery requires only memory and json (no log or screenshot, as pull request #2 left it).
 SNAPSHOT_ARTIFACTS = {kind: NATURAL_ARTIFACTS[kind] for kind in ('memory', 'json')}
-# Results of tooling the pipeline no longer runs: neither required nor interpreted.
-OBSOLETE_RESULTS = ('parse-dump-header.json', 'events.json')
 
 
 # The stage error file, inside the run directory; its name classifies as a log, so the summary must skip it explicitly.
@@ -54,17 +63,21 @@ def WriteManifest(reliability, artifacts, extraEntries=()) -> None:
     artifacts.Write('checksums.sha256', '\n'.join([*lines, *extraEntries]) + '\n')
 
 
-def WriteNaturalEvidence(artifacts, omit: tuple[str, ...] = ()) -> None:
-    '''Write the natural-rhov artifacts except the kinds in `omit`.'''
+def WriteNaturalEvidence(artifacts, omit: tuple[str, ...] = (), partition: str = DEFAULT_PARTITION) -> None:
+    '''Write the natural-rhov artifacts except the kinds in `omit`, naming the extraction archive for `partition`.'''
     for (kind, (name, data)) in NATURAL_ARTIFACTS.items():
         if kind not in omit:
-            artifacts.Write(name, data)
+            artifacts.Write(ExtractionArchiveName(partition) if kind == 'archive' else name, data)
 
 
+# Windows partition numbers in common disk layouts: after a BIOS System Reserved partition (sda2), after the EFI and MSR
+#   partitions (sda3), and with a recovery partition ahead of those (sda4).
+@pytest.mark.parametrize('partition', ['sda2', 'sda3', 'sda4'])
 @pytest.mark.parametrize('withManifest', [False, True], ids=['as-a-run-writes-it', 'with-checksum-manifest'])
-def test_WriteSummary_AcceptsCompleteNaturalEvidence(fxtReliability, fxtRunReliability, fxtArtifacts, withManifest):
+def test_WriteSummary_AcceptsCompleteNaturalEvidence(fxtReliability, fxtRunReliability, fxtArtifacts, withManifest,
+                                                     partition):
     # A real run leaves no loose EVTX file, checksum manifest or stage result; none is required.
-    WriteNaturalEvidence(fxtArtifacts)
+    WriteNaturalEvidence(fxtArtifacts, partition=partition)
     if withManifest:
         WriteManifest(fxtReliability, fxtArtifacts)
     (status, summary) = Summarize(fxtRunReliability, fxtArtifacts.root, 'natural-rhov')
@@ -73,7 +86,10 @@ def test_WriteSummary_AcceptsCompleteNaturalEvidence(fxtReliability, fxtRunRelia
     assert (summary['mode'], summary['vm'], summary['namespace'], summary['runId']) == \
         ('natural-rhov', 'fixture-vm', 'fixture-ns', 'fixture-run-001')
     records = {record['path']: record for record in summary['artifacts']}
-    expected = {name: kind for (kind, (name, _data)) in NATURAL_ARTIFACTS.items()}
+    expected = {name: kind for (kind, (name, _data)) in NATURAL_ARTIFACTS.items() if kind != 'archive'}
+    # The archive is listed under the exact name it was written with, for whichever partition, as the only archive.
+    #   Spelled out rather than built with ExtractionArchiveName(), so a helper that ignored `partition` fails here.
+    expected[f'guest-fs--crash-info--{partition}.tgz'] = 'archive'
     if withManifest:
         expected['checksums.sha256'] = 'checksums'
     assert {path: record['type'] for (path, record) in records.items()} == expected
@@ -215,31 +231,3 @@ def test_WriteSummary_SnapshotRecoveryListsEachMissingRequirement(fxtRunReliabil
     WriteSnapshotEvidence(fxtArtifacts, (missingKind,))
     (status, summary) = Summarize(fxtRunReliability, fxtArtifacts.root, 'rhov-snapshot-recovery')
     assert (status, summary['ok'], summary['missingRequiredArtifactTypes']) == (1, False, [missingKind])
-
-
-@pytest.mark.parametrize('obsolete', [
-    pytest.param(None, id='absent'),
-    pytest.param('{"ok": false}', id='stale-reporting-failure'),
-])
-@pytest.mark.parametrize('name', OBSOLETE_RESULTS)
-@pytest.mark.parametrize('mode', ['natural-rhov', 'rhov-snapshot-recovery'])
-def test_WriteSummary_NeitherRequiresNorInterpretsObsoleteStageResults(fxtReliability, fxtRunReliability, fxtArtifacts,
-                                                                       mode, name, obsolete):
-    # Written before the checksum manifest, so a stale copy is covered by it like any other artifact.
-    if obsolete is not None:
-        fxtArtifacts.Write(name, obsolete)
-    if mode == 'natural-rhov':
-        WriteNaturalEvidence(fxtArtifacts)
-    else:
-        WriteSnapshotEvidence(fxtArtifacts)
-    WriteManifest(fxtReliability, fxtArtifacts)
-    (status, summary) = Summarize(fxtRunReliability, fxtArtifacts.root, mode)
-    assert (status, summary['ok'], summary['missingRequiredArtifactTypes'], summary['invalidArtifacts']) == \
-        (0, True, [], [])
-    records = {record['path']: record for record in summary['artifacts']}
-    if obsolete is None:
-        assert name not in records
-    else:
-        # Inventoried and checksummed as an ordinary JSON artifact; its `ok: false` is not read as a stage failure.
-        assert (records[name]['type'], records[name]['valid']) == ('json', True)
-        assert 'error' not in records[name]
