@@ -2,7 +2,7 @@
 '''Behavioral contract: preflight-rhov.sh requires the guest OS extractor.
 
 ``preflight-rhov.sh`` checks that ``extract--guest-os--crash-info.sh`` is present
-next to it before it runs any required tool, because ``watch-crash.sh`` later
+next to it before it runs any required tool, because ``bsod-watcher.sh`` later
 runs that extractor for recovery. These tests copy the host script directory
 into an isolated mirror and run the real preflight script there. ``PATH``
 contains only stub commands for the tools preflight requires (each records its
@@ -15,7 +15,10 @@ Asserted behavior:
 * extractor missing: preflight exits 1, names the missing extractor, stops
   there without reaching its next check, and runs none of the stubbed tools;
 * extractor present (control): preflight passes the helper check and exits 1 at
-  the next check, the guest configuration inputs, which the mirror omits.
+  the next check, the lookup of the guest validator, which the mirror omits.
+
+Preflight reports a failure as an xtrace breadcrumb (``: 'preflight-rhov: ERROR:
+[<phase>] ...'``) on stderr, so the diagnostics are matched as substrings.
 
 Out of scope here, because existing tests exercise it:
 
@@ -23,16 +26,18 @@ Out of scope here, because existing tests exercise it:
   line, ``--help``): ``test_recovery.py`` executes the extractor by path, for
   example in ``test_Extractor_HelpSucceedsAndRejectsUnknownOrRemovedOptions``;
 * the watcher's call into the extractor: ``test_recovery.py`` and
-  ``test_recursive_mapping.py`` run ``watch-crash.sh``'s ``Recover`` function
-  against the real extractor.
+  ``test_recursive_mapping.py`` run the extractor call of ``bsod-watcher.sh``
+  (``WatcherDispatchCommand``) against the real extractor.
 
 Limits: ``requiredTools`` mirrors the tools preflight requires before its helper
 check. If preflight starts requiring another tool, or runs another external
 command through ``PATH`` before that check, the hermetic ``PATH`` makes the run
 stop early and these tests fail with preflight's output in the message. A
-command called by absolute path is not caught. Moving the guest configuration
-check ahead of the helper check also fails these tests, although preflight
-would still fail closed. They do not show that a full preflight run succeeds.
+command called by absolute path is not caught. Moving the guest validator
+lookup ahead of the helper check also fails these tests, although preflight
+would still fail closed. The control case relies on the validator not being in
+``host/``, the only directory the mirror copies. They do not show that a full
+preflight run succeeds.
 '''
 
 import shutil
@@ -47,7 +52,8 @@ extractorName = 'extract--guest-os--crash-info.sh'
 preflightName = 'preflight-rhov.sh'
 requiredTools = ('oc', 'virtctl', 'jq', 'python3', 'sha256sum', 'findmnt', 'timeout', 'realpath', 'sync')
 realCommands = ('bash', 'dirname')
-guestConfigError = 'preflight-rhov: ERROR: guest configuration inputs are missing'
+guestConfigError = ('preflight-rhov: ERROR: [local-inputs] '
+                    'required file not found under guest/host/bsod-pipeline/data: validate-crash-settings.ps1')
 stubScript = '''#!/bin/sh
 printf '%s\\n' "${0##*/} $*" >> "${STUB_LOG}"
 exit 97
@@ -73,7 +79,8 @@ class PreflightExtractorHelperTests(unittest.TestCase):
             realPath = shutil.which(command)
             self.assertIsNotNone(realPath, f'{command} is required to run {preflightName}')
             (self.stubDir / command).symlink_to(realPath)
-        self.missingHelperError = f'preflight-rhov: ERROR: required helper missing: {self.mirrorDir / extractorName}'
+        self.missingHelperError = ('preflight-rhov: ERROR: [local-inputs] watcher helper is missing or not executable: '
+                                   f'{self.mirrorDir / extractorName}')
 
     def MirrorHostScripts(self, omit=()):
         for source in sorted(hostDir.iterdir()):
@@ -98,14 +105,13 @@ class PreflightExtractorHelperTests(unittest.TestCase):
     def test_Preflight_MissingExtractorFailsBeforeRunningRequiredTools(self):
         self.MirrorHostScripts(omit=(extractorName,))
         result = self.RunPreflight()
-        lines = result.stderr.splitlines()
         with self.subTest(check='exit status'):
             self.assertEqual(result.returncode, 1, f'unexpected exit status; stderr:\n{result.stderr}')
         with self.subTest(check='diagnostic names the extractor'):
-            self.assertIn(self.missingHelperError, lines,
+            self.assertIn(self.missingHelperError, result.stderr,
                           f'missing-helper error not reported; stderr:\n{result.stderr}')
         with self.subTest(check='stopped at the helper check'):
-            self.assertNotIn(guestConfigError, lines,
+            self.assertNotIn(guestConfigError, result.stderr,
                              f'preflight continued past the missing extractor; stderr:\n{result.stderr}')
         with self.subTest(check='no stubbed tool ran'):
             self.assertEqual(self.StubCalls(), [],
@@ -114,18 +120,17 @@ class PreflightExtractorHelperTests(unittest.TestCase):
     def test_Preflight_PresentExtractorPassesHelperCheck(self):
         self.MirrorHostScripts()
         result = self.RunPreflight()
-        lines = result.stderr.splitlines()
         with self.subTest(check='exit status'):
             self.assertEqual(result.returncode, 1, f'unexpected exit status; stderr:\n{result.stderr}')
         with self.subTest(check='extractor accepted'):
-            self.assertNotIn(self.missingHelperError, lines,
+            self.assertNotIn(self.missingHelperError, result.stderr,
                              f'preflight rejected a present extractor; stderr:\n{result.stderr}')
-        # The guest configuration check follows the helper check; reaching it shows the helper check passed.
+        # The guest validator lookup follows the helper check; reaching it shows the helper check passed.
         with self.subTest(check='reached the next check'):
-            self.assertIn(guestConfigError, lines,
+            self.assertIn(guestConfigError, result.stderr,
                           f'preflight stopped somewhere other than the next check; stderr:\n{result.stderr}')
         with self.subTest(check='no stubbed tool ran'):
-            self.assertEqual(self.StubCalls(), [], 'preflight ran a required tool before its guest configuration check')
+            self.assertEqual(self.StubCalls(), [], 'preflight ran a required tool before its guest validator lookup')
 
 
 if __name__ == '__main__':

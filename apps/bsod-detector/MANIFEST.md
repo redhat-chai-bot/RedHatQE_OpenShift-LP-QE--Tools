@@ -15,31 +15,25 @@ A catalog of what ships in this tool and why each file is kept.
 ### Detect / watch
 | File | Description |
 |---|---|
-| `watch-crash.sh` | Primary KubeVirt entry point. Watch a Windows VM for a natural BSOD/freeze via the guest agent and collect evidence offline. |
+| `bsod-watcher.sh` | Crash watcher run by `bsod-pipeline/bsod-runner.sh`: arms on preflight metadata, pings through `bridge--host-guest.py`, captures evidence, stops the VM and runs the offline extractor. |
 | `preflight-rhov.sh` | Fail-closed platform/guest/RBAC/storage validation plus a short-lived recovery-image capability probe before arming. |
 | `reliability.py` | Pure state-machine, disk-progress, artifact-signature, checksum, and summary primitives. |
 | `extract--guest-os--crash-info.sh` | Snapshot-based RHOV recovery using pre-stop metadata and direct durable streams. |
 | `collect-host-signals.sh` | Capture host-side crash-correlation signals (split-lock `#AC`, Hyper-V enlightenments). |
 
-### Analyze
-| File | Description |
-|---|---|
-| `parse-dump-header.sh` | Read bug-check code and parameters from a Windows crash dump header (no debugger). |
-
 ### Access / lifecycle
 | File | Description |
 |---|---|
-| `guest-agent.py` | Drive a KubeVirt guest via the qemu-guest-agent. |
+| `bridge--host-guest.py` | qemu-guest-agent bridge (`ping`, `exec`, `put`, `psfile`) on an explicit, validated target; used by `bsod-watcher.sh` and, for every guest call, `preflight-rhov.sh`. |
 
 ---
 
-## src/scripts/guest/ — guest-side configuration (one-time setup)
+## src/scripts/guest/ — guest-side configuration and read-only validation
 
 | File | Description |
 |---|---|
-| `configure-dumps.ps1` | Configure CrashControl registry settings (`AutoReboot=0`, dump type). |
-| `golden-image-pre-reboot.ps1` | Prepare the golden image before sealing: VirtIO drivers, guest agent, pvpanic, recovery disabled, crash-dump registry, pre-allocated `DedicatedDump.sys` and `pagefile.sys` (reboots at the end). |
-| `golden-image-post-reboot.ps1` | Verify after that reboot that the golden-image crash settings are active; all checks must pass before sealing. |
+| `configure--OS.ps1` | Prepare the golden image by hand: crash-dump registry values, a fixed page file of RAM + 257 MB, `DedicatedDumpFile` removed and, optionally, VirtIO storage drivers and the QEMU Guest Agent. |
+| `validate-crash-settings.ps1` | Read-only check, run by `preflight-rhov.sh`, that the live crash settings and page file match `crash-control.json`; changes nothing. |
 
 ---
 
@@ -47,19 +41,32 @@ A catalog of what ships in this tool and why each file is kept.
 
 | File | Consumed by |
 |---|---|
-| `bugcheck-codes.json` | parse-dump-header.sh |
-| `crash-control.json` | configure-dumps.ps1, preflight-rhov.sh |
+| `bugcheck-codes.json` | Stop-code name reference; `relatedBugCheck` values in `host-signals.json` must resolve in it |
+| `crash-control.json` | validate-crash-settings.ps1 (uploaded and run by preflight-rhov.sh) |
 | `event-sources.json` | Reference data only (no active script consumer) |
 | `host-signals.json` | collect-host-signals.sh (host-only) |
 
 ---
 
-## src/scripts/crash-injector/ — The Pitcher (test-only)
+## src/scripts/bsod-pipeline/ — pipeline entry point
 
-Quarantined destructive tooling used only to validate the detector against a
-disposable snapshotted test VM. See
-[`src/scripts/crash-injector/README.md`](src/scripts/crash-injector/README.md).
+Runs one evidence run against an explicitly disposable test VM. See
+[`src/scripts/bsod-pipeline/README.md`](src/scripts/bsod-pipeline/README.md).
 
 | File | Description |
 |---|---|
-| `trigger-bsod-intentional.sh` | Intentional BSOD orchestration for an explicitly disposable test VM: preflight, crash injection, watcher and recovery. |
+| `bsod-runner.sh` | Passive runs only (`--mode watch` optional; other modes and unsupported settings are refused): preflight, `bsod-watcher.sh` armed, then current-run summary and Stopped-VM checks. |
+
+---
+
+## src/spec/ — test VM templates
+
+Templates for one disposable Windows test VM, rendered with `envsubst` and applied by an operator; no script in this
+repository applies them. See [`src/spec/README.md`](src/spec/README.md).
+
+| File | Description |
+|---|---|
+| `namespace.yaml` | Namespace with Pod Security labels. |
+| `source-dv.yaml` | CDI DataVolume importing the Windows golden image from S3; the credentials Secret is created outside the repository. |
+| `dv.yaml` | CDI DataVolume for the VM root disk, a CSI clone of the source; the only root-disk definition. |
+| `vm-spec.yaml` | KubeVirt VirtualMachine: `runStrategy: Manual`, static `isa` panic device, UEFI Secure Boot, no cloud-init. |

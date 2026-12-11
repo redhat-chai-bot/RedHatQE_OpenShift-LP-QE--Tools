@@ -2,14 +2,15 @@
 
 PowerShell scripts that run **inside the Windows guest**. Paths are relative to `apps/bsod-detector/`.
 
-| Script                | Purpose                                                                                                                                                   | How it runs                                                                                                                           |
-|-----------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------|
-| `configure--OS.ps1`   | Prepare the golden image: crash-dump registry values, page file and, optionally, the VirtIO storage drivers and the QEMU Guest Agent. Safe to run again.  | By hand in an elevated PowerShell session inside the guest. No script in this repository calls it.                                    |
-| `configure-dumps.ps1` | Apply `src/data/crash-control.json` before a crash test and report the values preflight checks before arming.                                             | `src/scripts/host/preflight-rhov.sh` through `guest-agent.py psfile` (see [Guest-agent communication](#guest-agent-communication)).   |
+| Script                        | Purpose                                                                                                                                                   | How it runs                                                                                                                           |
+|-------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------|
+| `configure--OS.ps1`           | Prepare the golden image: crash-dump registry values, page file and, optionally, the VirtIO storage drivers and the QEMU Guest Agent. Safe to run again.  | By hand in an elevated PowerShell session inside the guest. No script in this repository calls it.                                    |
+| `validate-crash-settings.ps1` | Read-only check that the live crash-dump settings match `src/data/crash-control.json`; changes nothing.                                                   | `src/scripts/host/preflight-rhov.sh` through `bridge--host-guest.py psfile` (see [Guest-agent communication](#guest-agent-communication)). |
 
-`configure--OS.ps1` replaces the earlier separate pre-reboot and post-reboot golden-image scripts, which are no longer
-in this directory. Unlike those scripts, it does not install pvpanic, change the Windows recovery settings, set
-`MinidumpDir` or restart Windows.
+`configure--OS.ps1` is the single golden-image configuration entry point. When a run reports `needReboot: true`,
+restart Windows yourself and run the same script again, without `-task`, to verify the settings (see
+[Restart and re-run behavior](#restart-and-re-run-behavior)). It does not install pvpanic, change the Windows recovery
+settings, set `MinidumpDir` or restart Windows, and its prerequisites (below) stay manual.
 
 ---
 
@@ -96,7 +97,8 @@ The script never restarts Windows. `needReboot` is `true` when the run:
 - changed the page-file setting, or
 - found the active page file missing or smaller than the computed size.
 
-Golden-image workflow:
+Golden-image workflow (a `watch`-mode preflight later runs the validator under the image's own PowerShell execution
+policy, without an override, so that policy must allow the uploaded script):
 1. Run `.\configure--OS.ps1`, with `-task` if the drivers or the guest agent are needed.
 2. If it reports `success: false`, fix the cause given in `note` and run it again with the same `-task`.
 3. If it reports `needReboot: true`, restart Windows yourself and run `.\configure--OS.ps1` again without `-task`.
@@ -116,40 +118,45 @@ Every run with bit `0x01` or `0x02` set downloads the ISO again.
 - Only `amd64` driver builds are looked for. The ISO is the current `latest-virtio` build, and the script checks no
   checksum of it.
 - Values are compared by data only, so a value whose data already matches keeps its existing registry type.
-- At preflight time `configure-dumps.ps1` applies `crash-control.json`, which on this branch still lists
-  `DedicatedDumpFile` (see below). It writes the value back and creates `C:\DedicatedDump.sys` again, both of which
-  `configure--OS.ps1` removes. `configure-dumps.ps1` sets `rebootRequired` only for a `CrashDumpEnabled` change, so
-  preflight does not ask for a restart after re-adding them.
+- Preflight never applies these settings. It only checks them with `validate-crash-settings.ps1` and stops when they
+  do not match `crash-control.json`, so run this script (and restart Windows when it asks) before arming a test.
 
 ---
 
-## `configure-dumps.ps1`
+## `validate-crash-settings.ps1`
 
-**Purpose**: Apply the recommended crash-dump settings from `crash-control.json` before a crash test, or with
-`-VerifyOnly` only report them.
+**Purpose**: Before a test is armed, check without changing anything that the live crash-dump settings match
+`crash-control.json`. It never writes the registry, CIM or page file, never reboots, and never downloads, stages,
+installs or runs any program.
 
-**Called by**: `preflight-rhov.sh`, which uploads the script and `crash-control.json` to `C:\Windows\Temp\` and runs
-it with `-DataFile C:\Windows\Temp\crash-control.json`. `BSOD_DET__CONFIGURE__DUMPS` and
-`BSOD_DET__CRASH_CONTROL__FILE` override the two host paths.
+**Called by**: `preflight-rhov.sh`, which uploads the script and `crash-control.json` to `C:\Windows\Temp\` and runs it
+with `-dataFile C:\Windows\Temp\crash-control.json`. `BSOD_DET__VALIDATE__CRASH_SETTINGS` (the file must be named
+`validate-crash-settings.ps1`) and `BSOD_DET__CRASH_CONTROL__FILE` override the two host paths.
 
 **Parameters**:
-- `-DumpType <name>`: a key of `crashDumpTypes` in `crash-control.json`; defaults to `recommended.crashDumpType`.
-  An unknown name exits with status 2.
-- `-VerifyOnly`: report the live values without writing anything (`applied` is `null`, `rebootRequired` is `false`).
-- `-DataFile <path>`: path to `crash-control.json`; required when the script is staged outside the repository layout.
+- `-dumpType <name>`: a key of `crashDumpTypes` in `crash-control.json`; defaults to `recommended.crashDumpType`.
+  An unknown name prints `{ "ok": false, "error": ..., "script": "validate-crash-settings.ps1" }` and exits with
+  status 2.
+- `-dataFile <path>`: path to `crash-control.json`; required when the script is copied outside the repository layout.
+  A missing data file stops the script with a PowerShell error and no JSON.
 
-Exit statuses 2 and 3 print `{ "ok": false, "error": ..., "script": "configure-dumps.ps1" }`; other errors, such as a
-missing data file, stop with a PowerShell error and no JSON.
+**What it checks** under `registryPath`:
+- every value in `recommended.values`, with `CrashDumpEnabled` taken from the selected dump type: present, of the
+  registry type `configure--OS.ps1` writes (strings `ExpandString`, numbers `DWord`) and equal after environment
+  variable expansion;
+- `DedicatedDumpFile` and every name in `recommended.absentValues` absent (a `DedicatedDumpFile` still listed in
+  `recommended.values` is validated as must-be-absent, with a warning on stderr);
+- the page file: adequate only for a `C:` entry in `PagingFiles` whose initial and maximum sizes are both at least
+  guest RAM + 257 MB (`requiredMB`). System-managed, missing, smaller or other-drive entries, or an unreadable RAM
+  size, are not adequate. `pageFile.notes` is descriptive and not read.
 
-**What it writes** (without `-VerifyOnly`; requires Administrator, otherwise exits with status 3): every value in
-`recommended.values`, strings as `ExpandString` and numbers as `DWord`, with `CrashDumpEnabled` taken from the
-selected dump type. If `DedicatedDumpFile` is set and the file does not exist, it creates the file with
-`fsutil file createnew`, sized at RAM + 1 MiB (16 GiB if the RAM size cannot be read); the `fsutil` exit status is
-not checked.
+A mismatch is reported in the JSON, not through the exit status. Preflight accepts exactly one JSON document with
+`script` `validate-crash-settings.ps1`, `action` `validated`, `ok`, `matchesRecommended` and `pageFile.adequate` true
+and `current.AutoReboot` 0.
 
-Values from `crash-control.json` on this branch, compared with `configure--OS.ps1`:
+Values in `crash-control.json`, compared with what `configure--OS.ps1` writes:
 
-| Value                     | `crash-control.json` (`configure-dumps.ps1`)  | `configure--OS.ps1`                       |
+| Value                     | `crash-control.json`                          | `configure--OS.ps1`                       |
 |---------------------------|-----------------------------------------------|-------------------------------------------|
 | `CrashDumpEnabled`        | `7` (`automatic`)                             | `7`                                       |
 | `AutoReboot`              | `0`                                           | `0`                                       |
@@ -157,57 +164,57 @@ Values from `crash-control.json` on this branch, compared with `configure--OS.ps
 | `Overwrite`               | `1`                                           | `1`                                       |
 | `LogEvent`                | `1`                                           | `1`                                       |
 | `DumpFile`                | `%SystemRoot%\MEMORY.DMP`                     | `%SystemRoot%\MEMORY.DMP`                 |
-| `MinidumpDir`             | `%SystemRoot%\Minidump`                       | Not managed                               |
-| `DedicatedDumpFile`       | `C:\DedicatedDump.sys` (file pre-created)     | Removed, file deleted                     |
-| Page file                 | Not changed                                   | `pagefile.sys` of at least RAM + 257 MiB  |
-
-**Reboot detection**: `rebootRequired` is `true` only when `CrashDumpEnabled` changed. Preflight stops when it is
-`true` and asks for `virtctl stop` and `virtctl start` followed by a re-run.
-
-**Page file**: `pageFile.adequate` is `true` whenever the `DedicatedDumpFile` value is set, whether or not the file
-exists. Otherwise it is `false` without a `PagingFiles` entry; for the `complete` dump type it requires a maximum size
-of at least RAM + 1 MiB, and for the
-other dump types any entry is enough. Preflight requires `ok`, `matchesRecommended`, `current.AutoReboot == 0`,
-`pageFile.adequate` and `rebootRequired == false`.
+| `DedicatedDumpFile`       | Must be absent                                | Removed, file deleted                     |
+| Page file                 | `C:` entry of at least RAM + 257 MiB          | `pagefile.sys` of at least RAM + 257 MiB  |
 
 **Output JSON** (abridged):
 ```
 {
   "ok": true,
-  "action": "applied",
+  "action": "validated",
+  "script": "validate-crash-settings.ps1",
   "requestedDumpType": "automatic",
-  "applied": { "CrashDumpEnabled": 7, ... },
+  "desired": { "CrashDumpEnabled": 7, ... },
   "current": { "CrashDumpEnabled": 7, "AutoReboot": 0, ... },
+  "mismatches": [],
   "matchesRecommended": true,
-  "rebootRequired": false,
-  "pageFile": { "configured": "...", "adequate": true }
+  "pageFile": { "configured": "...", "adequate": true, "requiredMB": 16641 }
 }
 ```
+
+The script needs PowerShell on Windows; the offline test suite checks only its read-only contract (no download,
+staging, registry-write or reboot code) and runs preflight against stubbed validator output.
 
 ---
 
 ## Guest-agent communication
 
-How `preflight-rhov.sh` runs `configure-dumps.ps1`:
+How `preflight-rhov.sh` runs `validate-crash-settings.ps1` (every preflight guest call goes through the bridge; the
+[watch-fixture sequence](../../../test/bsod_fixture/README.md#sequence) shows this step within a whole run):
 
 ```
-host: guest-agent.py psfile configure-dumps.ps1 --companion crash-control.json C:\Windows\Temp\crash-control.json -- -DataFile C:\Windows\Temp\crash-control.json
+host: bridge--host-guest.py psfile validate-crash-settings.ps1 --companion crash-control.json C:\Windows\Temp\crash-control.json -- -dataFile C:\Windows\Temp\crash-control.json
   ↓
-oc exec virt-launcher-<vm>-<hash>
+oc exec virt-launcher-<vm>-<hash> -c compute
   ↓
 virsh qemu-agent-command <ns>_<vm> '<QMP JSON>'
   ↓
 qemu-guest-agent (Windows service)
   ↓
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Windows\Temp\configure-dumps.ps1 -DataFile C:\Windows\Temp\crash-control.json
+powershell.exe -NoProfile -File C:\Windows\Temp\validate-crash-settings.ps1 -dataFile C:\Windows\Temp\crash-control.json
   ↓
 stdout/stderr captured → returned to host
 ```
+
+The bridge adds no execution-policy override, so the guest's configured PowerShell execution policy applies: it must
+let the uploaded validator run. A policy that blocks it stops preflight, with PowerShell's refusal on the line before
+`guest crash-setting validation failed (passive run: the guest execution policy applies, nothing is bypassed; a refusal shows above)`, and there is no retry and
+no other path that bypasses the policy.
 
 Scripts run this way run as `NT AUTHORITY\SYSTEM`: full Windows privilege, no interactive input.
 
 ## Related
 
-- `src/data/crash-control.json`: recommended values read by `configure-dumps.ps1`.
-- `src/scripts/host/guest-agent.py`: execution tunnel.
-- `src/scripts/host/preflight-rhov.sh`: runs `configure-dumps.ps1` and validates its output.
+- `src/data/crash-control.json`: recommended values and required absences read by `validate-crash-settings.ps1`.
+- `src/scripts/host/bridge--host-guest.py`: guest-agent bridge through which preflight makes every guest call.
+- `src/scripts/host/preflight-rhov.sh`: runs `validate-crash-settings.ps1` and validates its output.
