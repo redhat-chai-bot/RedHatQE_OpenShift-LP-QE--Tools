@@ -1,0 +1,23 @@
+# Template: render with envsubst before applying (see README.md here). The only definition of the VM root disk:
+# a CSI clone of the source DataVolume in source-dv.yaml; vm-spec.yaml refers to it by name.
+apiVersion: cdi.kubevirt.io/v1beta1
+kind: DataVolume
+metadata:
+  name: ${VM_NAME}-root-disk
+  namespace: ${NAMESPACE}
+  annotations:
+    cdi.kubevirt.io/cloneType: csi-clone
+    descheduler.alpha.kubernetes.io/evict: "true"
+spec:
+  pvc:
+    accessModes:
+    - ReadWriteOnce
+    storageClassName: ${STORAGE_CLASS}
+    volumeMode: Block
+    resources:
+      requests:
+        storage: ${STORAGE_SIZE}
+  source:
+    pvc:
+      name: ${SOURCE_DV}
+      namespace: ${NAMESPACE}

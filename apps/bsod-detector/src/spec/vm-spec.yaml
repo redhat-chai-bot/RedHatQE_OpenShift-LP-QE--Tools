@@ -1,0 +1,59 @@
+# Template for a disposable Windows test VM watched passively by the BSOD detector: render with envsubst before
+# applying (see README.md here). The root disk is the standalone DataVolume in dv.yaml. There is no cloud-init or other
+# first-boot script: the image must be a golden image prepared with src/scripts/guest/configure--OS.ps1.
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: ${VM_NAME}
+  namespace: ${NAMESPACE}
+spec:
+  # Manual: the VM runs only when an operator starts it; preflight-rhov.sh requires runStrategy Manual.
+  runStrategy: Manual
+  template:
+    metadata:
+      labels:
+        kubevirt.io/vm: ${VM_NAME}
+    spec:
+      domain:
+        cpu:
+          cores: ${CPU_CORES}
+          sockets: ${CPU_SOCKETS}
+          threads: ${CPU_THREADS}
+        devices:
+          disks:
+          - bootOrder: 1
+            disk:
+              bus: virtio
+            name: ${VM_NAME}-root-disk
+          interfaces:
+          - masquerade: {}
+            name: nic-0
+          # Declared statically so Windows can report a bug check to QEMU from boot on. bsod-runner.sh still tries a
+          # best-effort pvpanic-pci hot-add at run time, which not every QEMU build or machine type supports.
+          panicDevices:
+          - model: isa
+        features:
+          acpi: {}
+          hyperv:
+            relaxed: {}
+            vapic: {}
+            spinlocks:
+              spinlocks: 8191
+          smm: {}
+        firmware:
+          bootloader:
+            efi:
+              # On by default (needs smm above). Not verified on a live cluster with the Windows golden image.
+              secureBoot: true
+        # Guest RAM comes from resources.requests.memory. memory.guest and limits.memory are deliberately unset, so
+        # KubeVirt adds its own pod overhead and there is no hard pod memory limit (see README.md here).
+        resources:
+          requests:
+            memory: ${VM_MEMORY}
+      networks:
+      - name: nic-0
+        pod: {}
+      volumes:
+      - dataVolume:
+          name: ${VM_NAME}-root-disk
+        name: ${VM_NAME}-root-disk
